@@ -61,6 +61,25 @@ async def test_openai_provider_maps_chat_response_and_usage() -> None:
 
 
 @pytest.mark.asyncio
+async def test_openai_provider_keeps_unreported_usage_unknown() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "choices": [{"message": {"content": "No usage data"}}],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAIProvider(api_key="test-secret", client=client)
+        response = await provider.generate(_request())
+
+    assert response.usage.input_tokens is None
+    assert response.usage.output_tokens is None
+
+
+@pytest.mark.asyncio
 async def test_ollama_provider_maps_chat_response_and_options() -> None:
     received: dict[str, object] = {}
 
@@ -91,6 +110,26 @@ async def test_ollama_provider_maps_chat_response_and_options() -> None:
     assert response.usage.output_tokens == 5
     assert received["url"] == "https://ollama.test/api/chat"
     assert received["options"] == '{"num_predict": 25, "temperature": 0.2}'
+
+
+@pytest.mark.asyncio
+async def test_ollama_provider_keeps_unreported_usage_unknown() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-model",
+                "message": {"role": "assistant", "content": "No usage data"},
+                "done": True,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OllamaProvider(base_url="https://ollama.test", client=client)
+        response = await provider.generate(_request())
+
+    assert response.usage.input_tokens is None
+    assert response.usage.output_tokens is None
 
 
 @pytest.mark.asyncio

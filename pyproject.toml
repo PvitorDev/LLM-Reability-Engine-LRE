@@ -18,6 +18,10 @@ server = [
   "fastapi>=0.115,<1.0",
   "uvicorn>=0.34,<1.0",
 ]
+observability = [
+  "opentelemetry-api>=1.31,<2.0",
+  "opentelemetry-sdk>=1.31,<2.0",
+]
 dev = [
   "mypy>=1.14,<2.0",
   "pip-audit>=2.7,<3.0",

@@ -1,11 +1,14 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from lre.core.models import TaskComplexity
 
 
 class ModelProfile(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False, frozen=True)
+
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
+    pricing_version: str = Field(min_length=1)
     input_cost_per_million: float = Field(ge=0)
     output_cost_per_million: float = Field(ge=0)
     expected_latency_ms: float = Field(gt=0)

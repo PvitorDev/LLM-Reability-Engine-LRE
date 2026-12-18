@@ -15,8 +15,8 @@ class _OpenAIChoice(BaseModel):
 
 
 class _OpenAIUsage(BaseModel):
-    prompt_tokens: int = Field(default=0, ge=0)
-    completion_tokens: int = Field(default=0, ge=0)
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    completion_tokens: int | None = Field(default=None, ge=0)
 
 
 class _OpenAICompletion(BaseModel):
@@ -85,7 +85,7 @@ class OpenAIProvider(HTTPProviderAdapter):
             model=completion.model,
             status=ExecutionStatus.COMPLETED,
             usage=Usage(
-                input_tokens=usage.prompt_tokens if usage else 0,
-                output_tokens=usage.completion_tokens if usage else 0,
+                input_tokens=usage.prompt_tokens if usage else None,
+                output_tokens=usage.completion_tokens if usage else None,
             ),
         )

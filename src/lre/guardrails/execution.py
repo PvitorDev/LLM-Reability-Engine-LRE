@@ -17,6 +17,7 @@ from lre.core.exceptions import (
     ToolCallValidationError,
 )
 from lre.core.models import GenerateRequest, Usage
+from lre.cost import calculate_usage_cost
 from lre.guardrails.models import GuardrailPolicy, ToolCall, ToolDefinition
 from lre.routing.models import ModelProfile
 
@@ -40,8 +41,10 @@ class GuardrailExecution:
         self._calls = 0
         self._tool_calls = 0
         self._total_tokens = 0
+        self._has_complete_token_usage = True
         self._estimated_cost_usd = 0.0
         self._has_cost_estimate = False
+        self._has_complete_cost_estimate = True
         self._request_fingerprints: set[str] = set()
         self._tool_call_fingerprints: set[str] = set()
         self._active_tasks: dict[asyncio.Task[Any], asyncio.AbstractEventLoop] = {}
@@ -49,12 +52,12 @@ class GuardrailExecution:
         self._interrupt_reason = ""
 
     @property
-    def total_tokens(self) -> int:
-        return self._total_tokens
+    def total_tokens(self) -> int | None:
+        return self._total_tokens if self._has_complete_token_usage else None
 
     @property
     def estimated_cost_usd(self) -> float | None:
-        if not self._has_cost_estimate:
+        if not self._has_cost_estimate or not self._has_complete_cost_estimate:
             return None
         return self._estimated_cost_usd
 
@@ -66,6 +69,20 @@ class GuardrailExecution:
                 self._block("max_iterations", "Execution iteration limit exceeded")
             if fingerprint in self._request_fingerprints:
                 self._block("repeated_request", "Repeated execution request detected")
+            if not self._has_complete_token_usage:
+                self._block(
+                    "usage_unavailable",
+                    "Provider token usage is incomplete; token limits cannot be enforced",
+                )
+            if (
+                self.policy.max_cost_usd is not None
+                and self._has_cost_estimate
+                and not self._has_complete_cost_estimate
+            ):
+                self._block(
+                    "usage_unavailable",
+                    "Provider token usage is incomplete; cost limits cannot be enforced",
+                )
 
             remaining_tokens = self.policy.max_total_tokens - self._total_tokens
             if remaining_tokens <= 0:
@@ -127,19 +144,29 @@ class GuardrailExecution:
     def record_usage(self, usage: Usage, profile: ModelProfile | None) -> None:
         with self._lock:
             self._ensure_active()
-            total_tokens = usage.input_tokens + usage.output_tokens
-            self._total_tokens += total_tokens
+            known_tokens = tuple(
+                count for count in (usage.input_tokens, usage.output_tokens) if count is not None
+            )
+            if len(known_tokens) != 2:
+                self._has_complete_token_usage = False
+            self._total_tokens += sum(known_tokens)
             if self._total_tokens > self.policy.max_total_tokens:
                 self._block("max_total_tokens", "Execution token limit exceeded")
-            if usage.output_tokens > self.policy.max_output_tokens:
+            if (
+                usage.output_tokens is not None
+                and usage.output_tokens > self.policy.max_output_tokens
+            ):
                 self._block("max_output_tokens", "Execution output token limit exceeded")
 
             if profile is not None:
                 self._has_cost_estimate = True
-                self._estimated_cost_usd += (
-                    profile.input_cost_per_million * usage.input_tokens
-                    + profile.output_cost_per_million * usage.output_tokens
-                ) / 1_000_000
+                input_cost, output_cost = calculate_usage_cost(usage, profile)
+                if input_cost is None or output_cost is None:
+                    self._has_complete_cost_estimate = False
+                if input_cost is not None:
+                    self._estimated_cost_usd += float(input_cost)
+                if output_cost is not None:
+                    self._estimated_cost_usd += float(output_cost)
                 limit = self.policy.max_cost_usd
                 if limit is not None and self._estimated_cost_usd > limit:
                     self._block("max_cost_usd", "Execution cost limit exceeded")

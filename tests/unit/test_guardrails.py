@@ -64,6 +64,7 @@ def test_execution_enforces_token_and_cost_budgets() -> None:
     profile = ModelProfile(
         provider="test",
         model="model",
+        pricing_version="test-v1",
         input_cost_per_million=1,
         output_cost_per_million=1,
         expected_latency_ms=100,
@@ -86,6 +87,19 @@ def test_execution_enforces_output_token_limit() -> None:
         execution.record_usage(Usage(input_tokens=1, output_tokens=3), None)
 
     assert error.value.code == "max_output_tokens"
+
+
+def test_execution_preserves_unknown_usage_and_blocks_further_iterations() -> None:
+    execution = ExecutionGuardrails().begin()
+    execution.start_iteration(_request())
+    execution.record_usage(Usage(), None)
+
+    assert execution.total_tokens is None
+
+    with pytest.raises(GuardrailViolationError) as error:
+        execution.start_iteration(_request("A later request"))
+
+    assert error.value.code == "usage_unavailable"
 
 
 def test_tool_call_arguments_are_validated_against_declared_model() -> None:

@@ -13,8 +13,8 @@ class _OllamaMessage(BaseModel):
 class _OllamaChatResponse(BaseModel):
     model: str = Field(min_length=1)
     message: _OllamaMessage
-    prompt_eval_count: int = Field(default=0, ge=0)
-    eval_count: int = Field(default=0, ge=0)
+    prompt_eval_count: int | None = Field(default=None, ge=0)
+    eval_count: int | None = Field(default=None, ge=0)
 
 
 class OllamaProvider(HTTPProviderAdapter):

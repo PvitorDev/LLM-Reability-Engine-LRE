@@ -39,8 +39,8 @@ class GenerateRequest(BaseModel):
 
 
 class Usage(BaseModel):
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
 
 
 class ExecutionStatus(StrEnum):

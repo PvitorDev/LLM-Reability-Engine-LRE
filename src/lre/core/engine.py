@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import weakref
 from collections.abc import Callable, Mapping
@@ -24,6 +25,7 @@ from lre.core.models import (
     RoutingDecision,
 )
 from lre.guardrails import ExecutionGuardrails, GuardrailExecution
+from lre.observability import NullTracer, Tracer
 from lre.providers.base import ProviderAdapter
 from lre.routing.router import ModelRouter
 
@@ -44,6 +46,8 @@ class ReliabilityEngine:
         max_fallbacks: int = 1,
         guardrails: ExecutionGuardrails | None = None,
         context_manager: ContextManager | None = None,
+        tracer: Tracer | None = None,
+        include_content_in_traces: bool = False,
     ) -> None:
         if max_fallbacks < 0:
             raise ValueError("max_fallbacks must be non-negative")
@@ -52,6 +56,8 @@ class ReliabilityEngine:
         self._max_fallbacks = max_fallbacks
         self._guardrails = guardrails or ExecutionGuardrails()
         self._context_manager = context_manager
+        self._tracer = tracer if tracer is not None else NullTracer()
+        self._include_content_in_traces = include_content_in_traces
         self._context_locks: weakref.WeakValueDictionary[
             tuple[str, str],
             asyncio.Lock,
@@ -65,6 +71,29 @@ class ReliabilityEngine:
         tenant_id: str | None = None,
         session_id: str | None = None,
         context_max_tokens: int | None = None,
+    ) -> GenerateResponse:
+        with self._tracer.start_span("lre.generate") as span:
+            span.set_attribute("lre.operation", "generate")
+            try:
+                return await self._generate_with_context(
+                    request,
+                    execution=execution,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    context_max_tokens=context_max_tokens,
+                )
+            except Exception as exc:
+                span.set_error(type(exc).__name__)
+                raise
+
+    async def _generate_with_context(
+        self,
+        request: GenerateRequest,
+        *,
+        execution: GuardrailExecution | None,
+        tenant_id: str | None,
+        session_id: str | None,
+        context_max_tokens: int | None,
     ) -> GenerateResponse:
         context_values = (tenant_id, session_id, context_max_tokens)
         if all(value is None for value in context_values):
@@ -129,7 +158,7 @@ class ReliabilityEngine:
 
                         active_execution.require_cost_tracking(None)
                         active_execution.before_provider_call()
-                        response = await provider.generate(guarded_request)
+                        response = await self._call_provider(provider, guarded_request)
                         active_execution.record_usage(response.usage, None)
 
                     if context_key is not None and response.content:
@@ -212,7 +241,11 @@ class ReliabilityEngine:
     ) -> GenerateResponse:
         if self._router is None:
             raise ModelRoutingError("Model router is not configured")
-        plan = self._router.plan(request, available_providers=self._providers)
+        with self._tracer.start_span(
+            "lre.routing.plan",
+            {"routing.strategy": request.routing_strategy.value},
+        ):
+            plan = self._router.plan(request, available_providers=self._providers)
         candidates = plan.candidates[: self._max_fallbacks + 1]
         attempts: list[RoutingAttempt] = []
         last_error: ProviderError | None = None
@@ -233,7 +266,11 @@ class ReliabilityEngine:
             try:
                 execution.require_cost_tracking(profile)
                 execution.before_provider_call()
-                response = await provider.generate(routed_request)
+                response = await self._call_provider(
+                    provider,
+                    routed_request,
+                    model_name=profile.model,
+                )
             except (
                 ProviderUnavailableError,
                 ProviderTimeoutError,
@@ -280,6 +317,31 @@ class ReliabilityEngine:
         raise ProviderFallbackError(
             f"All {len(attempts)} configured provider attempts failed"
         ) from last_error
+
+    async def _call_provider(
+        self,
+        provider: ProviderAdapter,
+        request: GenerateRequest,
+        *,
+        model_name: str | None = None,
+    ) -> GenerateResponse:
+        attributes: dict[str, str] = {"provider.name": provider.name}
+        if model_name is not None:
+            attributes["model.name"] = model_name
+        if self._include_content_in_traces:
+            attributes["prompt.content"] = json.dumps(
+                [message.model_dump(mode="json") for message in request.messages],
+                separators=(",", ":"),
+            )
+        with self._tracer.start_span("lre.provider.generate", attributes) as span:
+            try:
+                response = await provider.generate(request)
+            except Exception as exc:
+                span.set_error(type(exc).__name__)
+                raise
+            if self._include_content_in_traces:
+                span.set_attribute("response.content", response.content)
+            return response
 
     async def aclose(self) -> None:
         closed: set[int] = set()

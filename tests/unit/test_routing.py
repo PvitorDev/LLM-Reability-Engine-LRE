@@ -35,6 +35,7 @@ def _profile(
     return ModelProfile(
         provider=provider,
         model=model,
+        pricing_version="test-v1",
         input_cost_per_million=input_cost,
         output_cost_per_million=output_cost,
         expected_latency_ms=latency,

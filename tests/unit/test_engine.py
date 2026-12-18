@@ -25,6 +25,48 @@ from lre.providers.base import ProviderAdapter
 from lre.routing import ModelProfile, ModelRouter
 
 
+class RecordingSpan:
+    def __init__(
+        self,
+        name: str,
+        attributes: dict[str, str | int | float | bool],
+    ) -> None:
+        self.name = name
+        self.attributes = attributes
+        self.error_type: str | None = None
+
+    def __enter__(self) -> "RecordingSpan":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: object,
+    ) -> None:
+        return None
+
+    def set_attribute(self, name: str, value: str | int | float | bool) -> None:
+        self.attributes[name] = value
+
+    def set_error(self, error_type: str) -> None:
+        self.error_type = error_type
+
+
+class RecordingTracer:
+    def __init__(self) -> None:
+        self.spans: list[RecordingSpan] = []
+
+    def start_span(
+        self,
+        name: str,
+        attributes: dict[str, str | int | float | bool] | None = None,
+    ) -> RecordingSpan:
+        span = RecordingSpan(name, dict(attributes or {}))
+        self.spans.append(span)
+        return span
+
+
 class FakeProvider(ProviderAdapter):
     def __init__(
         self,
@@ -65,6 +107,7 @@ def _profile(provider: str, model: str, cost: float) -> ModelProfile:
     return ModelProfile(
         provider=provider,
         model=model,
+        pricing_version="test-v1",
         input_cost_per_million=cost,
         output_cost_per_million=cost,
         expected_latency_ms=100,
@@ -174,6 +217,89 @@ async def test_engine_caps_output_and_accounts_for_usage() -> None:
     assert provider.last_request is not None
     assert provider.last_request.max_tokens == 12
     assert execution.total_tokens == 7
+
+
+@pytest.mark.asyncio
+async def test_engine_tracing_records_stages_without_prompt_or_response_content() -> None:
+    tracer = RecordingTracer()
+    engine = ReliabilityEngine({"test": FakeProvider("test")}, tracer=tracer)
+
+    response = await engine.generate(
+        GenerateRequest(
+            provider="test",
+            messages=[
+                Message(
+                    role=MessageRole.USER,
+                    content="private prompt payload",
+                )
+            ],
+        )
+    )
+
+    assert response.content == "Generated"
+    assert [span.name for span in tracer.spans] == [
+        "lre.generate",
+        "lre.provider.generate",
+    ]
+    trace_data = repr(
+        [(span.name, span.attributes, span.error_type) for span in tracer.spans]
+    )
+    assert "private prompt payload" not in trace_data
+    assert "Generated" not in trace_data
+
+
+@pytest.mark.asyncio
+async def test_engine_tracing_records_error_type_without_exception_message() -> None:
+    tracer = RecordingTracer()
+    provider = FakeProvider(
+        "test",
+        ProviderUnavailableError("private response and secret-key=hidden"),
+    )
+    engine = ReliabilityEngine({"test": provider}, tracer=tracer)
+
+    with pytest.raises(ProviderUnavailableError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test",
+                messages=[Message(role=MessageRole.USER, content="private prompt")],
+            )
+        )
+
+    assert [span.error_type for span in tracer.spans] == [
+        "ProviderUnavailableError",
+        "ProviderUnavailableError",
+    ]
+    trace_data = repr(
+        [(span.name, span.attributes, span.error_type) for span in tracer.spans]
+    )
+    assert "private prompt" not in trace_data
+    assert "secret-key=hidden" not in trace_data
+
+
+@pytest.mark.asyncio
+async def test_engine_trace_content_requires_explicit_opt_in() -> None:
+    tracer = RecordingTracer()
+    engine = ReliabilityEngine(
+        {"test": FakeProvider("test")},
+        tracer=tracer,
+        include_content_in_traces=True,
+    )
+
+    await engine.generate(
+        GenerateRequest(
+            provider="test",
+            messages=[
+                Message(
+                    role=MessageRole.USER,
+                    content="explicitly included prompt",
+                )
+            ],
+        )
+    )
+
+    provider_span = tracer.spans[1]
+    assert "explicitly included prompt" in provider_span.attributes["prompt.content"]
+    assert provider_span.attributes["response.content"] == "Generated"
 
 
 @pytest.mark.asyncio
