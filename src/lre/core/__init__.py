@@ -1,6 +1,10 @@
 from lre.core.engine import ReliabilityEngine
 from lre.core.exceptions import (
     ConfigurationError,
+    ExecutionInterruptedError,
+    ExecutionTimeoutError,
+    GuardrailConfigurationError,
+    GuardrailViolationError,
     LREError,
     ModelRoutingError,
     ProviderAuthenticationError,
@@ -10,6 +14,7 @@ from lre.core.exceptions import (
     ProviderResponseError,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    ToolCallValidationError,
 )
 from lre.core.models import (
     ExecutionStatus,
@@ -26,8 +31,12 @@ from lre.core.models import (
 __all__ = [
     "ConfigurationError",
     "ExecutionStatus",
+    "ExecutionInterruptedError",
+    "ExecutionTimeoutError",
     "GenerateRequest",
     "GenerateResponse",
+    "GuardrailConfigurationError",
+    "GuardrailViolationError",
     "LREError",
     "Message",
     "ModelRoutingError",
@@ -43,5 +52,6 @@ __all__ = [
     "RoutingDecision",
     "RoutingStrategy",
     "TaskComplexity",
+    "ToolCallValidationError",
     "Usage",
 ]

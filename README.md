@@ -4,7 +4,7 @@ Open-source reliability infrastructure for LLM applications.
 
 LLM Reliability Engine (LRE) sits between applications and LLM providers. It is designed to make executions more predictable, efficient and measurable through model routing, guardrails, context management, evaluation, cost tracking and observability.
 
-> Current development status: Phase 1 (provider adapters and deterministic model routing).
+> Current development status: Phase 2 (execution guardrails).
 
 ## Implemented
 
@@ -15,6 +15,8 @@ LLM Reliability Engine (LRE) sits between applications and LLM providers. It is 
 - OpenAI and Ollama async adapters
 - Deterministic cost/latency model routing with capability and complexity filters
 - Controlled fallback for provider timeouts, rate limits and availability failures
+- Execution limits for iterations, provider/tool calls, tokens, cost and elapsed time
+- Repeated-request detection, explicit interruption and Pydantic tool-argument validation
 - FastAPI application with `/health`
 - Structured logging setup
 - Specific exception types
@@ -106,6 +108,37 @@ Run lint and type checks:
 python -m ruff check .
 python -m mypy src tests
 ```
+
+## Execution guardrails
+
+Guardrails are configured when creating the engine. A `GuardrailExecution` can be
+shared across several `generate` calls to enforce aggregate limits and detect repeated
+requests within one logical execution:
+
+```python
+from lre import ExecutionGuardrails, GuardrailPolicy, ReliabilityEngine
+
+guardrails = ExecutionGuardrails(
+    GuardrailPolicy(
+        max_iterations=8,
+        max_calls=10,
+        max_tool_calls=4,
+        max_output_tokens=2048,
+        max_total_tokens=8000,
+        max_cost_usd=0.05,
+        timeout_seconds=20,
+    )
+)
+engine = ReliabilityEngine(providers, router=router, guardrails=guardrails)
+execution = guardrails.begin()
+response = await engine.generate(request, execution=execution)
+```
+
+Cost limits require a matching `ModelProfile` with configured input/output rates and
+provider responses with usage data. Tool calls can be structurally validated against
+declared Pydantic argument models; this does not execute tools or grant business
+authorization. Each `generate` call creates an isolated execution automatically when
+an execution is not supplied.
 
 ## Architecture
 

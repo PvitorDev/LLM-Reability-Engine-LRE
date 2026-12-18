@@ -36,3 +36,26 @@ class ProviderFallbackError(ProviderError):
 
 class ModelRoutingError(LREError):
     pass
+
+
+class GuardrailConfigurationError(LREError):
+    pass
+
+
+class GuardrailViolationError(LREError):
+    def __init__(self, message: str, *, code: str, execution_id: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.execution_id = execution_id
+
+
+class ExecutionTimeoutError(GuardrailViolationError):
+    pass
+
+
+class ExecutionInterruptedError(GuardrailViolationError):
+    pass
+
+
+class ToolCallValidationError(GuardrailViolationError):
+    pass

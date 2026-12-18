@@ -1,7 +1,14 @@
+import asyncio
+
 import pytest
 
 from lre.core.engine import ReliabilityEngine
-from lre.core.exceptions import ProviderAuthenticationError, ProviderUnavailableError
+from lre.core.exceptions import (
+    ExecutionTimeoutError,
+    GuardrailViolationError,
+    ProviderAuthenticationError,
+    ProviderUnavailableError,
+)
 from lre.core.models import (
     ExecutionStatus,
     GenerateRequest,
@@ -10,15 +17,26 @@ from lre.core.models import (
     MessageRole,
     Usage,
 )
+from lre.guardrails import ExecutionGuardrails, GuardrailPolicy
 from lre.providers.base import ProviderAdapter
 from lre.routing import ModelProfile, ModelRouter
 
 
 class FakeProvider(ProviderAdapter):
-    def __init__(self, provider_name: str, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        provider_name: str,
+        error: Exception | None = None,
+        *,
+        usage: Usage | None = None,
+        delay_seconds: float = 0,
+    ) -> None:
         self._provider_name = provider_name
         self.error = error
+        self.usage = usage or Usage()
+        self.delay_seconds = delay_seconds
         self.calls = 0
+        self.last_request: GenerateRequest | None = None
 
     @property
     def name(self) -> str:
@@ -26,6 +44,9 @@ class FakeProvider(ProviderAdapter):
 
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         self.calls += 1
+        self.last_request = request
+        if self.delay_seconds:
+            await asyncio.sleep(self.delay_seconds)
         if self.error is not None:
             raise self.error
         return GenerateResponse(
@@ -33,7 +54,7 @@ class FakeProvider(ProviderAdapter):
             provider=self.name,
             model=request.model or "test-model",
             status=ExecutionStatus.COMPLETED,
-            usage=Usage(),
+            usage=self.usage,
         )
 
 
@@ -125,3 +146,117 @@ async def test_engine_does_not_fallback_after_authentication_failure() -> None:
 
     assert rejected.calls == 1
     assert backup.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_engine_caps_output_and_accounts_for_usage() -> None:
+    provider = FakeProvider(
+        "test",
+        usage=Usage(input_tokens=4, output_tokens=3),
+    )
+    execution = ExecutionGuardrails(
+        GuardrailPolicy(max_output_tokens=12, max_total_tokens=20)
+    ).begin()
+    engine = ReliabilityEngine({"test": provider})
+
+    response = await engine.generate(
+        GenerateRequest(
+            provider="test",
+            messages=[Message(role=MessageRole.USER, content="Hello")],
+        ),
+        execution=execution,
+    )
+
+    assert response.usage.output_tokens == 3
+    assert provider.last_request is not None
+    assert provider.last_request.max_tokens == 12
+    assert execution.total_tokens == 7
+
+
+@pytest.mark.asyncio
+async def test_engine_rejects_repeated_request_in_same_execution() -> None:
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine({"test": provider})
+    execution = ExecutionGuardrails().begin()
+    request = GenerateRequest(
+        provider="test",
+        messages=[Message(role=MessageRole.USER, content="Hello")],
+    )
+
+    await engine.generate(request, execution=execution)
+    with pytest.raises(GuardrailViolationError, match="Repeated"):
+        await engine.generate(request, execution=execution)
+
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_times_out_and_interrupts_slow_provider() -> None:
+    provider = FakeProvider("test", delay_seconds=0.1)
+    execution = ExecutionGuardrails(GuardrailPolicy(timeout_seconds=0.01)).begin()
+    engine = ReliabilityEngine(
+        {"test": provider},
+    )
+
+    with pytest.raises(ExecutionTimeoutError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test",
+                messages=[Message(role=MessageRole.USER, content="Hello")],
+            ),
+            execution=execution,
+        )
+
+    assert provider.calls == 1
+    with pytest.raises(GuardrailViolationError, match="interrupted"):
+        await engine.generate(
+            GenerateRequest(
+                provider="test",
+                messages=[Message(role=MessageRole.USER, content="Try again")],
+            ),
+            execution=execution,
+        )
+
+
+@pytest.mark.asyncio
+async def test_explicit_interrupt_cancels_an_active_provider_call() -> None:
+    provider = FakeProvider("test", delay_seconds=1)
+    execution = ExecutionGuardrails().begin()
+    engine = ReliabilityEngine({"test": provider})
+    request = GenerateRequest(
+        provider="test",
+        messages=[Message(role=MessageRole.USER, content="Hello")],
+    )
+    task = asyncio.create_task(engine.generate(request, execution=execution))
+
+    while provider.calls == 0:
+        await asyncio.sleep(0)
+    execution.interrupt("cancelled by caller")
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_enforces_cost_limit_using_routed_profile() -> None:
+    provider = FakeProvider(
+        "test",
+        usage=Usage(input_tokens=10, output_tokens=10),
+    )
+    router = ModelRouter([_profile("test", "model", 1_000_000)])
+    engine = ReliabilityEngine(
+        {"test": provider},
+        router=router,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=1)),
+    )
+
+    with pytest.raises(GuardrailViolationError) as error:
+        await engine.generate(
+            GenerateRequest(
+                messages=[Message(role=MessageRole.USER, content="Hello")],
+            )
+        )
+
+    assert error.value.code == "max_cost_usd"
+    assert provider.calls == 1

@@ -1,7 +1,9 @@
+import asyncio
 import logging
 from collections.abc import Mapping
 
 from lre.core.exceptions import (
+    ExecutionTimeoutError,
     ModelRoutingError,
     ProviderError,
     ProviderFallbackError,
@@ -15,6 +17,7 @@ from lre.core.models import (
     RoutingAttempt,
     RoutingDecision,
 )
+from lre.guardrails import ExecutionGuardrails, GuardrailExecution
 from lre.providers.base import ProviderAdapter
 from lre.routing.router import ModelRouter
 
@@ -28,28 +31,71 @@ class ReliabilityEngine:
         *,
         router: ModelRouter | None = None,
         max_fallbacks: int = 1,
+        guardrails: ExecutionGuardrails | None = None,
     ) -> None:
         if max_fallbacks < 0:
             raise ValueError("max_fallbacks must be non-negative")
         self._providers = dict(providers or {})
         self._router = router
         self._max_fallbacks = max_fallbacks
+        self._guardrails = guardrails or ExecutionGuardrails()
 
-    async def generate(self, request: GenerateRequest) -> GenerateResponse:
-        if self._router is not None:
-            return await self._generate_with_routing(request)
+    async def generate(
+        self,
+        request: GenerateRequest,
+        *,
+        execution: GuardrailExecution | None = None,
+    ) -> GenerateResponse:
+        active_execution = execution or self._guardrails.begin()
+        task = asyncio.current_task()
+        if task is not None:
+            active_execution.register_task(task)
+        try:
+            guarded_request = active_execution.start_iteration(request)
+            timeout = asyncio.timeout(active_execution.policy.timeout_seconds)
+            try:
+                async with timeout:
+                    if self._router is not None:
+                        return await self._generate_with_routing(
+                            guarded_request,
+                            active_execution,
+                        )
 
-        provider_name = request.provider
-        if provider_name is None:
-            raise ProviderUnavailableError("A provider must be selected")
+                    provider_name = guarded_request.provider
+                    if provider_name is None:
+                        raise ProviderUnavailableError("A provider must be selected")
 
-        provider = self._providers.get(provider_name)
-        if provider is None:
-            raise ProviderUnavailableError(f"Provider '{provider_name}' is not configured")
+                    provider = self._providers.get(provider_name)
+                    if provider is None:
+                        raise ProviderUnavailableError(
+                            f"Provider '{provider_name}' is not configured"
+                        )
 
-        return await provider.generate(request)
+                    active_execution.require_cost_tracking(None)
+                    active_execution.before_provider_call()
+                    response = await provider.generate(guarded_request)
+                    active_execution.record_usage(response.usage, None)
+                    return response
+            except TimeoutError:
+                if not timeout.expired():
+                    raise
+                active_execution.block(
+                    "timeout",
+                    "Execution timed out",
+                    error_type=ExecutionTimeoutError,
+                )
+            except asyncio.CancelledError:
+                active_execution.interrupt("Execution cancelled")
+                raise
+        finally:
+            if task is not None:
+                active_execution.unregister_task(task)
 
-    async def _generate_with_routing(self, request: GenerateRequest) -> GenerateResponse:
+    async def _generate_with_routing(
+        self,
+        request: GenerateRequest,
+        execution: GuardrailExecution,
+    ) -> GenerateResponse:
         if self._router is None:
             raise ModelRoutingError("Model router is not configured")
         plan = self._router.plan(request, available_providers=self._providers)
@@ -71,6 +117,8 @@ class ReliabilityEngine:
                 update={"provider": profile.provider, "model": profile.model}
             )
             try:
+                execution.require_cost_tracking(profile)
+                execution.before_provider_call()
                 response = await provider.generate(routed_request)
             except (
                 ProviderUnavailableError,
@@ -94,6 +142,7 @@ class ReliabilityEngine:
                 )
                 continue
 
+            execution.record_usage(response.usage, profile)
             attempts.append(
                 RoutingAttempt(
                     provider=profile.provider,
