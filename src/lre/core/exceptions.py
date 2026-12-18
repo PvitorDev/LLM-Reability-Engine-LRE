@@ -58,6 +58,10 @@ class ProviderResponseTooLargeError(ProviderResponseError):
     pass
 
 
+class ProviderStreamingUnsupportedError(ProviderError):
+    pass
+
+
 class ProviderFallbackError(ProviderError):
     pass
 

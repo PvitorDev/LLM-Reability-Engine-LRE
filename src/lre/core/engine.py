@@ -4,7 +4,8 @@ import asyncio
 import json
 import logging
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import aclosing
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from lre.core.exceptions import (
@@ -13,12 +14,14 @@ from lre.core.exceptions import (
     ProviderError,
     ProviderFallbackError,
     ProviderRateLimitError,
+    ProviderResponseError,
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
 from lre.core.models import (
     GenerateRequest,
     GenerateResponse,
+    GenerateStreamEvent,
     Message,
     MessageRole,
     RoutingAttempt,
@@ -62,6 +65,81 @@ class ReliabilityEngine:
             tuple[str, str],
             asyncio.Lock,
         ] = weakref.WeakValueDictionary()
+
+    async def generate_stream(
+        self,
+        request: GenerateRequest,
+        *,
+        execution: GuardrailExecution | None = None,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        with self._tracer.start_span("lre.generate_stream") as span:
+            span.set_attribute("lre.operation", "generate_stream")
+            active_execution = execution or self._guardrails.begin()
+            task = asyncio.current_task()
+            if task is not None:
+                active_execution.register_task(task)
+            try:
+                guarded_request = active_execution.start_iteration(request)
+                timeout = asyncio.timeout(active_execution.policy.timeout_seconds)
+                try:
+                    async with timeout:
+                        if self._router is not None:
+                            events = self._generate_stream_with_routing(
+                                guarded_request,
+                                active_execution,
+                            )
+                            async with aclosing(events):
+                                async for event in events:
+                                    yield event
+                        else:
+                            provider_name = guarded_request.provider
+                            if provider_name is None:
+                                raise ProviderUnavailableError(
+                                    "A provider must be selected"
+                                )
+                            provider = self._providers.get(provider_name)
+                            if provider is None:
+                                raise ProviderUnavailableError(
+                                    f"Provider '{provider_name}' is not configured"
+                                )
+                            active_execution.require_cost_tracking(None)
+                            active_execution.before_provider_call()
+                            completed = False
+                            events = self._call_provider_stream(
+                                provider,
+                                guarded_request,
+                            )
+                            async with aclosing(events):
+                                async for event in events:
+                                    if event.event_type == "completed":
+                                        if event.usage is None:
+                                            raise ProviderResponseError(
+                                                "Provider stream completed without usage metadata"
+                                            )
+                                        active_execution.record_usage(event.usage, None)
+                                        completed = True
+                                    yield event
+                            if not completed:
+                                raise ProviderResponseError(
+                                    "Provider stream ended without a completion event"
+                                )
+                except TimeoutError:
+                    if not timeout.expired():
+                        raise
+                    active_execution.block(
+                        "timeout",
+                        "Execution timed out",
+                        error_type=ExecutionTimeoutError,
+                    )
+                except asyncio.CancelledError:
+                    active_execution.interrupt("Execution cancelled")
+                    raise
+            except Exception as exc:
+                span.set_error(type(exc).__name__)
+                raise
+            finally:
+                if task is not None:
+                    active_execution.unregister_task(task)
 
     async def generate(
         self,
@@ -318,6 +396,97 @@ class ReliabilityEngine:
             f"All {len(attempts)} configured provider attempts failed"
         ) from last_error
 
+    async def _generate_stream_with_routing(
+        self,
+        request: GenerateRequest,
+        execution: GuardrailExecution,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        if self._router is None:
+            raise ModelRoutingError("Model router is not configured")
+        with self._tracer.start_span(
+            "lre.routing.plan",
+            {"routing.strategy": request.routing_strategy.value},
+        ):
+            plan = self._router.plan(request, available_providers=self._providers)
+        candidates = plan.candidates[: self._max_fallbacks + 1]
+        attempts: list[RoutingAttempt] = []
+        last_error: ProviderError | None = None
+
+        for profile in candidates:
+            provider = self._providers[profile.provider]
+            routed_request = request.model_copy(
+                update={"provider": profile.provider, "model": profile.model}
+            )
+            received_content = False
+            try:
+                execution.require_cost_tracking(profile)
+                execution.before_provider_call()
+                events = self._call_provider_stream(
+                    provider,
+                    routed_request,
+                    model_name=profile.model,
+                )
+                async with aclosing(events):
+                    async for event in events:
+                        if event.event_type == "chunk":
+                            received_content = True
+                            yield event
+                            continue
+                        if event.usage is None:
+                            raise ProviderResponseError(
+                                "Provider stream completed without usage metadata"
+                            )
+                        execution.record_usage(event.usage, profile)
+                        attempts.append(
+                            RoutingAttempt(
+                                provider=profile.provider,
+                                model=profile.model,
+                                outcome="succeeded",
+                            )
+                        )
+                        decision = RoutingDecision(
+                            strategy=plan.strategy,
+                            selected_provider=profile.provider,
+                            selected_model=profile.model,
+                            reason=plan.reason,
+                            attempts=attempts,
+                        )
+                        yield event.model_copy(update={"routing_decision": decision})
+                        return
+                raise ProviderResponseError(
+                    "Provider stream ended without a completion event"
+                )
+            except (
+                ProviderUnavailableError,
+                ProviderTimeoutError,
+                ProviderRateLimitError,
+            ) as exc:
+                if received_content:
+                    raise
+                last_error = exc
+                attempts.append(
+                    RoutingAttempt(
+                        provider=profile.provider,
+                        model=profile.model,
+                        outcome="failed",
+                        failure_type=type(exc).__name__,
+                    )
+                )
+                logger.warning(
+                    "routing.stream_attempt_failed provider=%s model=%s failure_type=%s",
+                    profile.provider,
+                    profile.model,
+                    type(exc).__name__,
+                )
+
+        if last_error is None:
+            raise ModelRoutingError("Routing produced no provider stream attempts")
+        if len(attempts) == 1:
+            raise last_error
+        raise ProviderFallbackError(
+            f"All {len(attempts)} configured provider stream attempts failed"
+        ) from last_error
+
     async def _call_provider(
         self,
         provider: ProviderAdapter,
@@ -342,6 +511,41 @@ class ReliabilityEngine:
             if self._include_content_in_traces:
                 span.set_attribute("response.content", response.content)
             return response
+
+    async def _call_provider_stream(
+        self,
+        provider: ProviderAdapter,
+        request: GenerateRequest,
+        *,
+        model_name: str | None = None,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        attributes: dict[str, str] = {"provider.name": provider.name}
+        if model_name is not None:
+            attributes["model.name"] = model_name
+        if self._include_content_in_traces:
+            attributes["prompt.content"] = json.dumps(
+                [message.model_dump(mode="json") for message in request.messages],
+                separators=(",", ":"),
+            )
+        response_parts: list[str] | None = (
+            [] if self._include_content_in_traces else None
+        )
+        with self._tracer.start_span(
+            "lre.provider.generate_stream",
+            attributes,
+        ) as span:
+            try:
+                events = provider.generate_stream(request)
+                async with aclosing(events):
+                    async for event in events:
+                        if response_parts is not None and event.content is not None:
+                            response_parts.append(event.content)
+                        yield event
+                if response_parts is not None:
+                    span.set_attribute("response.content", "".join(response_parts))
+            except Exception as exc:
+                span.set_error(type(exc).__name__)
+                raise
 
     async def aclose(self) -> None:
         closed: set[int] = set()

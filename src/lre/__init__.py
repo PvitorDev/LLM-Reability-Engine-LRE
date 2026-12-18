@@ -9,6 +9,7 @@ from lre.core.exceptions import (
     ContextSessionNotFoundError,
     MemoryIntegrityError,
 )
+from lre.core.models import GenerateStreamEvent
 from lre.guardrails import (
     ExecutionGuardrails,
     GuardrailExecution,
@@ -28,6 +29,7 @@ __all__ = [
     "ContextWindow",
     "ContextStore",
     "ExecutionGuardrails",
+    "GenerateStreamEvent",
     "GuardrailExecution",
     "GuardrailPolicy",
     "ModelProfile",

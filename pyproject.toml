@@ -6,12 +6,23 @@ build-backend = "hatchling.build"
 name = "llm-reliability-engine"
 version = "0.1.0"
 description = "Reliability infrastructure for LLM applications"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.13"
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: OS Independent",
+]
 dependencies = [
   "httpx>=0.28,<1.0",
   "pydantic>=2.10,<3.0",
   "pydantic-settings>=2.7,<3.0",
 ]
+
+[project.scripts]
+lre-server = "lre.api.__main__:main"
 
 [project.optional-dependencies]
 server = [
@@ -23,15 +34,22 @@ observability = [
   "opentelemetry-sdk>=1.31,<2.0",
 ]
 dev = [
+  "build>=1.2,<2.0",
+  "detect-secrets>=1.5,<2.0",
   "mypy>=1.14,<2.0",
   "pip-audit>=2.7,<3.0",
   "pytest>=9.0.3,<10.0",
   "pytest-asyncio>=1.0,<2.0",
   "ruff>=0.8,<1.0",
+  "twine>=6.0,<7.0",
 ]
 
 [tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
 packages = ["src/lre"]
+
+[tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
 
 [tool.pytest.ini_options]
 addopts = "-ra"
