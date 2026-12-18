@@ -1,6 +1,8 @@
 import pytest
+from pydantic import SecretStr
 
 from lre.config.settings import LRESettings
+from lre.providers.factory import create_providers
 
 
 def test_settings_use_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -25,3 +27,18 @@ def test_settings_read_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert settings.app_name == "Test Engine"
     assert settings.port == 9123
+
+
+@pytest.mark.asyncio
+async def test_provider_factory_only_configures_openai_with_a_nonempty_key() -> None:
+    without_openai = create_providers(LRESettings(openai_api_key=None))
+    with_openai = create_providers(
+        LRESettings(openai_api_key=SecretStr("test-key"))
+    )
+
+    assert set(without_openai) == {"ollama"}
+    assert set(with_openai) == {"ollama", "openai"}
+
+    await without_openai["ollama"].aclose()
+    await with_openai["ollama"].aclose()
+    await with_openai["openai"].aclose()

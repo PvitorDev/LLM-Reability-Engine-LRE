@@ -2,7 +2,13 @@ from lre.core.engine import ReliabilityEngine
 from lre.core.exceptions import (
     ConfigurationError,
     LREError,
+    ModelRoutingError,
+    ProviderAuthenticationError,
     ProviderError,
+    ProviderFallbackError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
     ProviderUnavailableError,
 )
 from lre.core.models import (
@@ -10,6 +16,10 @@ from lre.core.models import (
     GenerateRequest,
     GenerateResponse,
     Message,
+    RoutingAttempt,
+    RoutingDecision,
+    RoutingStrategy,
+    TaskComplexity,
     Usage,
 )
 
@@ -20,8 +30,18 @@ __all__ = [
     "GenerateResponse",
     "LREError",
     "Message",
+    "ModelRoutingError",
+    "ProviderAuthenticationError",
     "ProviderError",
+    "ProviderFallbackError",
+    "ProviderRateLimitError",
+    "ProviderResponseError",
+    "ProviderTimeoutError",
     "ProviderUnavailableError",
     "ReliabilityEngine",
+    "RoutingAttempt",
+    "RoutingDecision",
+    "RoutingStrategy",
+    "TaskComplexity",
     "Usage",
 ]

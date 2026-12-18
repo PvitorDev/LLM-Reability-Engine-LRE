@@ -12,3 +12,6 @@ class ProviderAdapter(ABC):
     @abstractmethod
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         raise NotImplementedError
+
+    async def aclose(self) -> None:
+        return None

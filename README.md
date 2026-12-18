@@ -4,20 +4,23 @@ Open-source reliability infrastructure for LLM applications.
 
 LLM Reliability Engine (LRE) sits between applications and LLM providers. It is designed to make executions more predictable, efficient and measurable through model routing, guardrails, context management, evaluation, cost tracking and observability.
 
-> Current development status: Phase 0 (architectural foundation).
+> Current development status: Phase 1 (provider adapters and deterministic model routing).
 
-## Phase 0 scope
+## Implemented
 
 - Modular Python package
 - Centralized Pydantic configuration
-- Core request, response and execution contracts
-- Provider interface
+- Core request and response contracts
+- Shared provider interface
+- OpenAI and Ollama async adapters
+- Deterministic cost/latency model routing with capability and complexity filters
+- Controlled fallback for provider timeouts, rate limits and availability failures
 - FastAPI application with `/health`
 - Structured logging setup
 - Specific exception types
-- Unit and API tests
+- Unit and integration-style tests using mocked HTTP responses
 
-No database, Redis, provider API key or external service is required to start the base application.
+Live calls to OpenAI and Ollama are optional and were not needed to run the test suite. OpenAI requires an API key; Ollama requires a running local server and an installed model.
 
 ## Requirements
 
@@ -57,6 +60,14 @@ Environment variables are loaded once through `LRESettings`.
 | `LRE_HOST` | `127.0.0.1` | Local server host |
 | `LRE_PORT` | `8000` | Local server port |
 | `LRE_LOG_LEVEL` | `INFO` | Logging level |
+| `LRE_OPENAI_API_KEY` | unset | Optional OpenAI API key |
+| `LRE_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
+| `LRE_OPENAI_MODEL` | unset | Optional default OpenAI model |
+| `LRE_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL |
+| `LRE_OLLAMA_MODEL` | unset | Optional default Ollama model |
+| `LRE_PROVIDER_TIMEOUT_SECONDS` | `30` | HTTP timeout for provider requests |
+
+You can copy [`.env.example`](.env.example) to `.env` and fill in the provider values you use. Never commit `.env` or real credentials.
 
 Example:
 
@@ -70,21 +81,15 @@ python -m uvicorn lre.api.app:app --reload
 
 ```text
 src/lre/
-├── api/            # FastAPI application
-├── config/         # Centralized settings
-├── core/           # Contracts and engine coordination
-├── providers/      # Shared provider interface
-├── routing/        # Reserved for Phase 1
-├── guardrails/     # Reserved for Phase 2
-├── context/        # Reserved for Phase 3
-├── evaluation/     # Reserved for Phase 4
-├── cost/           # Reserved for Phase 4
-├── observability/  # Reserved for Phase 4
-└── storage/        # Reserved for optional persistence
+├── api/             # FastAPI application
+├── config/          # Centralized settings
+├── core/            # Contracts and execution coordination
+├── providers/       # OpenAI, Ollama and provider interface
+└── routing/         # Model profiles and deterministic routing
 
 tests/
-├── unit/
-└── integration/
+├── unit/            # Contracts, providers, routing and engine
+└── integration/     # API health endpoint
 ```
 
 ## Development
@@ -107,10 +112,12 @@ python -m mypy src tests
 The project uses a modular monolith:
 
 - `core` defines and coordinates the main contracts.
-- `providers` defines a provider-independent adapter boundary.
+- `providers` isolates provider-specific HTTP protocols behind a shared interface.
+- `routing` selects only configured, enabled models that meet the request constraints.
 - `api` exposes transport concerns only.
 - `config` owns environment configuration.
-- Future phases are added behind these boundaries instead of changing the public contracts prematurely.
+- Provider prices and expected latency are supplied through `ModelProfile`; no vendor prices or measured latency are hard-coded. Cost ranking currently orders by the configured sum of input and output rates.
+- Fallback is limited to timeout, rate-limit and provider-availability errors. Authentication and request/response validation errors are not retried on another model.
 
 Detailed product and phase requirements are documented in [docs.md](docs.md).
 
