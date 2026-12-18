@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -16,6 +17,7 @@ from lre.core.exceptions import (
 from lre.core.models import Message, MessageRole
 
 TokenCounter = Callable[[tuple[Message, ...]], int]
+logger = logging.getLogger(__name__)
 
 
 class ContextWindow(BaseModel):
@@ -42,6 +44,7 @@ class ContextManager:
     def __init__(self, token_counter: TokenCounter) -> None:
         self._token_counter = token_counter
         self._sessions: dict[tuple[str, str], list[_StoredMessage]] = {}
+        self._critical_manifests: dict[tuple[str, str], dict[str, str]] = {}
 
     def create_session(self, tenant_id: str, session_id: str) -> None:
         key = self._session_key(tenant_id, session_id)
@@ -50,11 +53,13 @@ class ContextManager:
                 f"Session '{session_id}' already exists for tenant '{tenant_id}'"
             )
         self._sessions[key] = []
+        self._critical_manifests[key] = {}
 
     def delete_session(self, tenant_id: str, session_id: str) -> None:
         key = self._session_key(tenant_id, session_id)
         self._require_session(tenant_id, session_id)
         del self._sessions[key]
+        del self._critical_manifests[key]
 
     def append(
         self,
@@ -66,6 +71,8 @@ class ContextManager:
         critical: bool = False,
     ) -> str:
         records = self._require_session(tenant_id, session_id)
+        key = self._session_key(tenant_id, session_id)
+        manifest = self._manifest_for(key)
         if isinstance(priority, bool) or not isinstance(priority, int):
             raise ValueError("priority must be an integer")
 
@@ -73,7 +80,7 @@ class ContextManager:
         message_id = uuid4().hex
         is_critical = critical or message.role is MessageRole.SYSTEM
         digest = (
-            self._integrity_digest(message_id, serialized_message)
+            self._integrity_digest(message_id, serialized_message, priority)
             if is_critical
             else None
         )
@@ -86,16 +93,20 @@ class ContextManager:
                 integrity_digest=digest,
             )
         )
+        if digest is not None:
+            manifest[message_id] = digest
         return message_id
 
     def get_messages(self, tenant_id: str, session_id: str) -> tuple[Message, ...]:
         records = self._require_session(tenant_id, session_id)
-        self._verify_records(records)
+        key = self._session_key(tenant_id, session_id)
+        self._verify_records(records, self._manifest_for(key))
         return tuple(self._decode(record) for record in records)
 
     def verify_integrity(self, tenant_id: str, session_id: str) -> bool:
         records = self._require_session(tenant_id, session_id)
-        self._verify_records(records)
+        key = self._session_key(tenant_id, session_id)
+        self._verify_records(records, self._manifest_for(key))
         return True
 
     def compact(
@@ -105,57 +116,74 @@ class ContextManager:
         *,
         max_tokens: int,
     ) -> ContextWindow:
+        key = self._session_key(tenant_id, session_id)
         records = self._require_session(tenant_id, session_id)
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
             raise ValueError("max_tokens must be a positive integer")
-        self._verify_records(records)
+        original_records = tuple(records)
+        manifest = self._manifest_for(key)
+        original_manifest = dict(manifest)
+        try:
+            self._verify_records(records, original_manifest)
 
-        critical_records = [record for record in records if record.critical]
-        selected_ids = {record.message_id for record in critical_records}
-        selected_tokens = self._count_tokens(critical_records)
-        if selected_tokens > max_tokens:
-            raise ContextBudgetExceededError(
-                f"Critical messages require {selected_tokens} tokens, "
-                f"exceeding the {max_tokens}-token budget"
+            critical_records = [record for record in records if record.critical]
+            selected_ids = {record.message_id for record in critical_records}
+            selected_tokens = self._count_tokens(critical_records)
+            self._verify_records(records, original_manifest)
+            if selected_tokens > max_tokens:
+                raise ContextBudgetExceededError(
+                    f"Critical messages require {selected_tokens} tokens, "
+                    f"exceeding the {max_tokens}-token budget"
+                )
+
+            ranked_records = sorted(
+                enumerate(records),
+                key=lambda item: (-item[1].priority, -item[0]),
             )
+            for _, record in ranked_records:
+                if record.critical:
+                    continue
+                candidate_ids = selected_ids | {record.message_id}
+                candidate_records = [
+                    candidate
+                    for candidate in records
+                    if candidate.message_id in candidate_ids
+                ]
+                candidate_tokens = self._count_tokens(candidate_records)
+                if candidate_tokens <= max_tokens:
+                    selected_ids.add(record.message_id)
+                    selected_tokens = candidate_tokens
 
-        ranked_records = sorted(
-            enumerate(records),
-            key=lambda item: (-item[1].priority, -item[0]),
-        )
-        for _, record in ranked_records:
-            if record.critical:
-                continue
-            candidate_ids = selected_ids | {record.message_id}
-            candidate_records = [
-                candidate
-                for candidate in records
-                if candidate.message_id in candidate_ids
+            selected_records = [
+                record for record in records if record.message_id in selected_ids
             ]
-            candidate_tokens = self._count_tokens(candidate_records)
-            if candidate_tokens <= max_tokens:
-                selected_ids.add(record.message_id)
-                selected_tokens = candidate_tokens
+            omitted_records = [
+                record for record in records if record.message_id not in selected_ids
+            ]
+            self._verify_records(selected_records, original_manifest)
 
-        selected_records = [
-            record for record in records if record.message_id in selected_ids
-        ]
-        omitted_records = [
-            record for record in records if record.message_id not in selected_ids
-        ]
-        self._verify_records(selected_records)
-        self._sessions[self._session_key(tenant_id, session_id)] = selected_records
+            window = ContextWindow(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                messages=tuple(self._decode(record) for record in selected_records),
+                token_count=selected_tokens,
+                omitted_message_ids=tuple(
+                    record.message_id for record in omitted_records
+                ),
+                integrity_verified=True,
+            )
+        except MemoryIntegrityError:
+            self._sessions[key] = list(original_records)
+            self._critical_manifests[key] = original_manifest
+            raise
 
-        return ContextWindow(
-            tenant_id=tenant_id,
-            session_id=session_id,
-            messages=tuple(self._decode(record) for record in selected_records),
-            token_count=selected_tokens,
-            omitted_message_ids=tuple(
-                record.message_id for record in omitted_records
-            ),
-            integrity_verified=True,
-        )
+        self._sessions[key] = selected_records
+        for record in omitted_records:
+            logger.info(
+                "Discarded context item id=%s reason=token_budget",
+                record.message_id,
+            )
+        return window
 
     @staticmethod
     def _session_key(tenant_id: str, session_id: str) -> tuple[str, str]:
@@ -190,23 +218,48 @@ class ContextManager:
         return token_count
 
     @staticmethod
-    def _integrity_digest(message_id: str, serialized_message: str) -> str:
-        payload = f"{message_id}\0{serialized_message}".encode()
+    def _integrity_digest(
+        message_id: str,
+        serialized_message: str,
+        priority: int,
+    ) -> str:
+        payload = f"{message_id}\0{priority}\0{serialized_message}".encode()
         return hashlib.sha256(payload).hexdigest()
 
+    def _manifest_for(self, key: tuple[str, str]) -> dict[str, str]:
+        try:
+            return self._critical_manifests[key]
+        except KeyError as exc:
+            raise MemoryIntegrityError("Critical memory manifest is missing") from exc
+
     @classmethod
-    def _verify_records(cls, records: list[_StoredMessage]) -> None:
-        for record in records:
-            if not record.critical:
-                continue
-            expected_digest = cls._integrity_digest(
+    def _verify_records(
+        cls,
+        records: list[_StoredMessage],
+        manifest: dict[str, str],
+    ) -> None:
+        record_ids = [record.message_id for record in records]
+        if len(record_ids) != len(set(record_ids)):
+            raise MemoryIntegrityError("Memory contains duplicate item identifiers")
+
+        critical_records = {
+            record.message_id: record for record in records if record.critical
+        }
+        if critical_records.keys() != manifest.keys():
+            raise MemoryIntegrityError("Critical memory items are missing or inconsistent")
+
+        for message_id, expected_digest in manifest.items():
+            record = critical_records[message_id]
+            actual_digest = cls._integrity_digest(
                 record.message_id,
                 record.serialized_message,
+                record.priority,
             )
-            if record.integrity_digest is None or not hmac.compare_digest(
-                record.integrity_digest,
-                expected_digest,
+            if (
+                record.integrity_digest is None
+                or not hmac.compare_digest(record.integrity_digest, actual_digest)
+                or not hmac.compare_digest(expected_digest, actual_digest)
             ):
                 raise MemoryIntegrityError(
-                    f"Critical message '{record.message_id}' failed integrity verification"
+                    f"Critical message '{message_id}' failed integrity verification"
                 )
