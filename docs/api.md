@@ -1,0 +1,90 @@
+# Standalone API
+
+Start the optional server with `lre-server`. It binds to `127.0.0.1:8000` by
+default; interactive API documentation is available at `/docs`.
+
+## Authentication and server configuration
+
+Providers, provider URLs, and provider credentials are configured only on the
+server. Requests may select a configured provider and model, but cannot provide
+provider endpoints, API keys, or other provider configuration.
+
+For a non-loopback bind, set a non-empty `LRE_API_AUTH_TOKEN`. Every API endpoint,
+including health, requires the matching `Authorization: Bearer <token>` header.
+Never put the token in source control or client-side code.
+
+`LRE_CORS_ALLOWED_ORIGINS` is an allowlist; wildcard origins are rejected. Only
+`GET` and `POST` are allowed by the API CORS policy. Request bodies are limited by
+`LRE_MAX_REQUEST_BYTES`, and concurrent generation requests are capped by
+`LRE_MAX_CONCURRENT_REQUESTS`.
+
+The Standalone API always returns sanitized errors, even when `LRE_DEBUG=true`.
+Requests and provider responses are not logged by default.
+
+## Health
+
+`GET /health` returns the application status and configured environment.
+
+## Generate
+
+`POST /generate` accepts a JSON request:
+
+```json
+{
+  "provider": "ollama",
+  "model": "your-configured-model",
+  "messages": [
+    {"role": "user", "content": "Hello"}
+  ],
+  "max_tokens": 128
+}
+```
+
+`provider` and `model` select server-configured options. Other request fields are
+defined by the Pydantic schema published in `/openapi.json`; unknown fields such as
+`api_key` and `base_url` are rejected.
+
+PowerShell example:
+
+```powershell
+$body = @{
+    provider = "ollama"
+    model = "your-configured-model"
+    messages = @(@{ role = "user"; content = "Hello" })
+    max_tokens = 128
+} | ConvertTo-Json -Depth 5
+
+Invoke-RestMethod `
+    -Uri "http://127.0.0.1:8000/generate" `
+    -Method Post `
+    -ContentType "application/json" `
+    -Body $body
+```
+
+## Streaming
+
+`POST /generate/stream` returns Server-Sent Events (`text/event-stream`). `chunk`
+events carry content; `completed` events carry usage and routing metadata. A
+sanitized `error` event is sent if generation fails after the stream has started.
+Disconnecting the client cancels the stream and closes provider resources.
+
+PowerShell example using the included client:
+
+```powershell
+python examples\api_client.py `
+    --provider ollama `
+    --model your-configured-model `
+    --prompt "Hello" `
+    --stream
+```
+
+For authenticated remote use, provide `LRE_API_AUTH_TOKEN` in the client's
+environment. Do not pass credentials as command-line arguments.
+
+## Error responses
+
+- `401`: missing or invalid Bearer token.
+- `413`: request body exceeds the configured limit.
+- `422`: invalid request; submitted content is not echoed.
+- `502`: provider or guardrail request could not be completed.
+- `500`: unexpected internal error; internal details are not returned.

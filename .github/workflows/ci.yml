@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install project and development tools
+        run: python -m pip install -e ".[dev,server]"
+      - name: Tests
+        run: pytest
+      - name: Ruff
+        run: ruff check
+      - name: MyPy
+        run: mypy src
+      - name: Dependency audit
+        run: pip-audit --skip-editable
+      - name: Secret scan
+        shell: bash
+        run: |
+          detect-secrets scan --all-files --exclude-files '(\.mypy_cache|\.ruff_cache|__pycache__|docs\.md$|/dist/|/build/|/\.secrets/)' --exclude-lines '(example-openai-key|client-value)' > "$RUNNER_TEMP/secret-scan.json"
+          python -c 'import json,sys; results=json.load(open(sys.argv[1], encoding="utf-8")).get("results", {}); count=sum(len(items) for items in results.values()); print(f"Secret scan findings: {count}"); sys.exit(count != 0)' "$RUNNER_TEMP/secret-scan.json"
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install build tools
+        run: python -m pip install build twine
+      - name: Build wheel and sdist
+        run: python -m build
+      - name: Validate distribution metadata
+        run: python -m twine check dist/*
+      - name: Install wheel without server extra
+        shell: bash
+        run: |
+          wheel="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
+          python -m venv "$RUNNER_TEMP/lre-base"
+          "$RUNNER_TEMP/lre-base/bin/python" -m pip install "$wheel" pytest pytest-asyncio
+          "$RUNNER_TEMP/lre-base/bin/python" -c 'import importlib.util, lre; assert importlib.util.find_spec("fastapi") is None; assert importlib.util.find_spec("opentelemetry") is None; print("base import passed without server or observability extras")'
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/lre-base/bin/python" -m pytest -p no:cacheprovider -c "$GITHUB_WORKSPACE/pyproject.toml" -o pythonpath= "$GITHUB_WORKSPACE/tests/packaging/test_embedded_no_server.py"
+      - name: Install sdist without server extra
+        shell: bash
+        run: |
+          sdist="$(find dist -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          python -m venv "$RUNNER_TEMP/lre-sdist"
+          "$RUNNER_TEMP/lre-sdist/bin/python" -m pip install "$sdist"
+          "$RUNNER_TEMP/lre-sdist/bin/python" -c 'import importlib.util, lre; assert importlib.util.find_spec("fastapi") is None; print("sdist base import passed without server extra")'
+      - name: Install wheel with server extra
+        shell: bash
+        run: |
+          wheel="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
+          python -m venv "$RUNNER_TEMP/lre-server"
+          "$RUNNER_TEMP/lre-server/bin/python" -m pip install "${wheel}[server]"
+          "$RUNNER_TEMP/lre-server/bin/python" -c 'import fastapi; from lre.api.app import app; print(f"server extra import passed: {app.title}")'

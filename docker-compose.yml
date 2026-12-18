@@ -1,0 +1,42 @@
+services:
+  lre:
+    build:
+      context: .
+    environment:
+      LRE_HOST: 0.0.0.0
+      LRE_PORT: "8000"
+      LRE_API_AUTH_TOKEN_FILE: /run/secrets/lre_api_auth_token
+      LRE_OPENAI_API_KEY: ${LRE_OPENAI_API_KEY:-}
+    ports:
+      - "127.0.0.1:${LRE_PUBLISHED_PORT:-8000}:8000"
+    secrets:
+      - lre_api_auth_token
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - /usr/local/bin/lre-healthcheck.py
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+secrets:
+  lre_api_auth_token:
+    file: ${LRE_API_AUTH_TOKEN_FILE:?Set LRE_API_AUTH_TOKEN_FILE to a file containing the API token}

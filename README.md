@@ -4,7 +4,7 @@ Open-source reliability infrastructure for LLM applications.
 
 LLM Reliability Engine (LRE) sits between applications and LLM providers. It is designed to make executions more predictable, efficient and measurable through model routing, guardrails, context management, evaluation, cost tracking and observability.
 
-> Current development status: Phase 3 (Context & Memory Engine), completed. Phase 4 has not started.
+> Current development status: Phases 3 and 4 are complete. Phase 5 is in progress.
 
 ## Implemented
 
@@ -18,7 +18,8 @@ LLM Reliability Engine (LRE) sits between applications and LLM providers. It is 
 - Execution limits for iterations, provider/tool calls, tokens, cost and elapsed time
 - Repeated-request detection, explicit interruption and Pydantic tool-argument validation
 - Context sessions integrated with the engine, deterministic priority-based compaction, critical-message integrity checks, configurable retention, and opt-in SQLite persistence
-- FastAPI application with `/health`
+- Optional FastAPI Standalone API with health, generation, and SSE streaming endpoints
+- Asynchronous streaming support for OpenAI and Ollama providers
 - Structured logging setup
 - Specific exception types
 - Unit and integration-style tests using mocked HTTP responses
@@ -46,7 +47,7 @@ tools are available through `python -m pip install ".[dev]"`.
 ## Run locally
 
 ```powershell
-python -m uvicorn lre.api.app:app --reload
+lre-server
 ```
 
 Open:
@@ -63,10 +64,14 @@ Environment variables are loaded once through `LRESettings`.
 |---|---:|---|
 | `LRE_APP_NAME` | `LLM Reliability Engine` | Application name |
 | `LRE_ENVIRONMENT` | `development` | Runtime environment |
-| `LRE_DEBUG` | `false` | Enables FastAPI debug mode |
+| `LRE_DEBUG` | `false` | API errors remain sanitized regardless of this setting |
 | `LRE_HOST` | `127.0.0.1` | Local server host |
 | `LRE_PORT` | `8000` | Local server port |
 | `LRE_LOG_LEVEL` | `INFO` | Logging level |
+| `LRE_API_AUTH_TOKEN` | unset | Required for non-loopback binds; Bearer token for all endpoints |
+| `LRE_CORS_ALLOWED_ORIGINS` | empty | Explicit CORS origin allowlist; `*` is rejected |
+| `LRE_MAX_REQUEST_BYTES` | `1048576` | Maximum request body size (1 MiB) |
+| `LRE_MAX_CONCURRENT_REQUESTS` | `16` | Maximum simultaneous generation requests |
 | `LRE_OPENAI_API_KEY` | unset | Optional OpenAI API key |
 | `LRE_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
 | `LRE_OPENAI_MODEL` | unset | Optional default OpenAI model |
@@ -76,14 +81,23 @@ Environment variables are loaded once through `LRESettings`.
 | `LRE_PROVIDER_MAX_RESPONSE_BYTES` | `10485760` | Maximum provider response size (10 MiB) |
 
 You can copy [`.env.example`](.env.example) to `.env` and fill in the provider values you use. Never commit `.env` or real credentials.
+The Standalone API always sanitizes errors; `LRE_DEBUG` does not enable traceback
+responses. See [the API guide](docs/api.md) before using a non-loopback bind.
 
 Example:
 
 ```powershell
 $env:LRE_ENVIRONMENT="development"
 $env:LRE_LOG_LEVEL="DEBUG"
-python -m uvicorn lre.api.app:app --reload
+lre-server
 ```
+
+### Generate and stream
+
+The API provides `GET /health`, `POST /generate`, and `POST /generate/stream`.
+Request fields select a configured provider/model; clients cannot send API keys or
+provider URLs. See [docs/api.md](docs/api.md) for typed request/response shapes,
+authentication, and streaming examples.
 
 ## Project structure
 
@@ -96,6 +110,8 @@ src/lre/
 ├── providers/       # OpenAI, Ollama and provider interface
 └── routing/         # Model profiles and deterministic routing
 
+docs/                 # Public installation, API, integration and architecture guides
+examples/             # Offline Embedded SDK and Standalone API examples
 tests/
 ├── unit/            # Contracts, providers, context, routing and engine
 ├── integration/     # API health endpoint
@@ -114,7 +130,7 @@ Run lint and type checks:
 
 ```powershell
 python -m ruff check .
-python -m mypy src tests
+python -m mypy src
 ```
 
 ## Execution guardrails
@@ -165,7 +181,9 @@ The project uses a modular monolith:
 - Provider prices and expected latency are supplied through `ModelProfile`; no vendor prices or measured latency are hard-coded. Cost ranking currently orders by the configured sum of input and output rates.
 - Fallback is limited to timeout, rate-limit and provider-availability errors. Authentication and request/response validation errors are not retried on another model.
 
-Detailed product and phase requirements are documented in [docs.md](docs.md).
+See the [installation guide](docs/installation.md), [API guide](docs/api.md),
+[SDK integration guide](docs/integration.md), [architecture overview](docs/architecture.md),
+and [benchmark limitations](docs/benchmark.md).
 
 ## Public health response
 
