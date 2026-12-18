@@ -80,18 +80,94 @@ generation and streaming without network access or credentials:
 python examples\embedded_mock.py
 ```
 
-In an application, construct `ReliabilityEngine` with provider adapters configured
-by the host application:
+The following complete example shows the Embedded request/response path. The usage
+counts are mock data, not measurements from a provider:
 
 ```python
-from lre import ReliabilityEngine
+import asyncio
 
-engine = ReliabilityEngine(providers={"my-provider": configured_provider})
+from lre import ReliabilityEngine
+from lre.core.models import (
+    ExecutionStatus,
+    GenerateRequest,
+    GenerateResponse,
+    Message,
+    MessageRole,
+    Usage,
+)
+from lre.providers.base import ProviderAdapter
+
+
+class MockProvider(ProviderAdapter):
+    @property
+    def name(self) -> str:
+        return "mock"
+
+    async def generate(self, request: GenerateRequest) -> GenerateResponse:
+        return GenerateResponse(
+            content="A response from the in-process mock.",
+            provider=self.name,
+            model=request.model or "mock-model",
+            status=ExecutionStatus.COMPLETED,
+            usage=Usage(input_tokens=6, output_tokens=7),
+        )
+
+
+async def main() -> None:
+    engine = ReliabilityEngine(providers={"mock": MockProvider()})
+    request = GenerateRequest(
+        provider="mock",
+        model="mock-model",
+        messages=[Message(role=MessageRole.USER, content="Say hello.")],
+    )
+    response = await engine.generate(request)
+    print(response.content)
+    print(
+        f"Usage: input={response.usage.input_tokens}, "
+        f"output={response.usage.output_tokens}"
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
-The provider adapter owns communication with its service. Keep API keys and provider
+Replace `MockProvider` with an adapter configured by the host application. The
+provider adapter owns communication with its service. Keep API keys and provider
 URLs in server-side configuration. See the [SDK integration guide](docs/integration.md)
 for the request and response contracts.
+
+## Core imports and errors
+
+The package root exports the common SDK types. Provider and execution exceptions
+are imported from `lre.core.exceptions`:
+
+```python
+from lre import (
+    ContextBudgetExceededError,
+    ContextManager,
+    ExecutionGuardrails,
+    GuardrailPolicy,
+    MemoryIntegrityError,
+    ModelProfile,
+    ModelRouter,
+    ReliabilityEngine,
+    SQLiteContextStore,
+)
+from lre.core.exceptions import (
+    ExecutionTimeoutError,
+    GuardrailViolationError,
+    ModelRoutingError,
+    ProviderFallbackError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+)
+```
+
+`ExecutionTimeoutError` is a `GuardrailViolationError`. A routed call may propagate
+a timeout/rate-limit error when only one candidate is attempted, or raise
+`ProviderFallbackError` after multiple candidates fail. Handle
+`MemoryIntegrityError` and `ContextBudgetExceededError` around context operations.
 
 ## Standalone API
 
@@ -170,26 +246,79 @@ Each `ModelProfile` includes a `pricing_version`, input and output rates,
 strategies rank only on these supplied values; LRE does not ship fixed vendor
 prices.
 
+Build a profile and router using values supplied by your own versioned
+configuration; capability names must match the request's
+`required_capabilities`:
+
+```python
+from collections.abc import Mapping
+
+from lre import ModelProfile, ModelRouter, ReliabilityEngine
+from lre.core.models import TaskComplexity
+from lre.providers.base import ProviderAdapter
+
+
+def build_routed_engine(
+    providers: Mapping[str, ProviderAdapter],
+    *,
+    provider_name: str,
+    model_name: str,
+    pricing_version: str,
+    input_rate_per_million: float,
+    output_rate_per_million: float,
+    expected_latency_ms: float,
+) -> ReliabilityEngine:
+    profile = ModelProfile(
+        provider=provider_name,
+        model=model_name,
+        pricing_version=pricing_version,
+        input_cost_per_million=input_rate_per_million,
+        output_cost_per_million=output_rate_per_million,
+        expected_latency_ms=expected_latency_ms,
+        capabilities=frozenset({"chat"}),
+        complexity_tier=TaskComplexity.STANDARD,
+    )
+    router = ModelRouter([profile])
+    return ReliabilityEngine(providers=providers, router=router)
+```
+
 Guardrails can be shared across several generation calls to enforce aggregate
 execution limits:
 
 ```python
-from lre import ExecutionGuardrails, GuardrailPolicy, ReliabilityEngine
+from collections.abc import Mapping
 
-guardrails = ExecutionGuardrails(
-    GuardrailPolicy(
-        max_iterations=8,
-        max_calls=10,
-        max_tool_calls=4,
-        max_output_tokens=2048,
-        max_total_tokens=8000,
-        max_cost_usd=0.05,
-        timeout_seconds=20,
-    )
+from lre import (
+    ExecutionGuardrails,
+    GuardrailPolicy,
+    ModelRouter,
+    ReliabilityEngine,
 )
-engine = ReliabilityEngine(providers, router=router, guardrails=guardrails)
-execution = guardrails.begin()
-response = await engine.generate(request, execution=execution)
+from lre.core.models import GenerateRequest, GenerateResponse
+from lre.providers.base import ProviderAdapter
+
+
+async def generate_with_limits(
+    providers: Mapping[str, ProviderAdapter],
+    router: ModelRouter,
+    request: GenerateRequest,
+) -> GenerateResponse:
+    guardrails = ExecutionGuardrails(
+        GuardrailPolicy(
+            max_iterations=8,
+            max_calls=10,
+            max_tool_calls=4,
+            max_output_tokens=2048,
+            max_total_tokens=8000,
+            timeout_seconds=20,
+        )
+    )
+    engine = ReliabilityEngine(
+        providers=providers,
+        router=router,
+        guardrails=guardrails,
+    )
+    return await engine.generate(request, execution=guardrails.begin())
 ```
 
 Cost and token usage limits depend on usage reported by the provider; cost limits
@@ -203,6 +332,40 @@ according to priority and token budget, and accepts an explicit `critical=True`
 flag for items whose integrity must be preserved. Integrity failure rejects
 compaction and retains the prior context. A `RetentionPolicy` can limit message
 count or age; `SQLiteContextStore` is available for opt-in persistence.
+
+This runnable example uses a word counter only to demonstrate the interface; use a
+token counter appropriate for your model in production:
+
+```python
+from lre import ContextManager
+from lre.core.models import Message, MessageRole
+
+
+def demo_token_counter(messages: tuple[Message, ...]) -> int:
+    return sum(len(message.content.split()) for message in messages)
+
+
+context = ContextManager(token_counter=demo_token_counter)
+context.create_session(tenant_id="tenant-1", session_id="session-1")
+context.append(
+    "tenant-1",
+    "session-1",
+    Message(role=MessageRole.USER, content="Keep answers concise."),
+    priority=100,
+    critical=True,
+)
+context.append(
+    "tenant-1",
+    "session-1",
+    Message(role=MessageRole.USER, content="Earlier details may be omitted."),
+)
+window = context.compact("tenant-1", "session-1", max_tokens=3)
+messages = context.get_messages("tenant-1", "session-1")
+assert window.integrity_verified and messages == window.messages
+```
+
+For persistence, pass `store=SQLiteContextStore("context.sqlite3")` when creating
+the manager; that database contains conversation data.
 
 Persistent context contains conversation data. Choose its storage location and
 access controls accordingly. The context manager logs discard decisions and
@@ -235,16 +398,25 @@ python -m pip install ".[observability]"
 ```
 
 ```python
+from collections.abc import Mapping
+
 from lre import ReliabilityEngine
 from lre.observability import OpenTelemetryTracer
+from lre.providers.base import ProviderAdapter
 
-tracer = OpenTelemetryTracer()
-engine = ReliabilityEngine(providers=providers, tracer=tracer)
+
+def build_instrumented_engine(
+    providers: Mapping[str, ProviderAdapter],
+) -> ReliabilityEngine:
+    return ReliabilityEngine(
+        providers=providers,
+        tracer=OpenTelemetryTracer(),
+    )
 ```
 
-Configure OpenTelemetry providers/exporters using your deployment's SDK
-configuration. The default engine uses a no-op tracer and does not require the
-extra. Trace and metric attributes exclude credentials and content by default;
+Configure OpenTelemetry providers/exporters using your deployment's SDK before
+building the engine. The default engine uses a no-op tracer and does not require
+the extra. Trace and metric attributes exclude credentials and content by default;
 recording prompt/response attributes requires explicit opt-in.
 
 ## Docker Compose
