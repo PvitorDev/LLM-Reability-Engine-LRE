@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import asyncio
 import logging
-from collections.abc import Mapping
+import weakref
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from lre.core.exceptions import (
     ExecutionTimeoutError,
@@ -14,6 +18,8 @@ from lre.core.exceptions import (
 from lre.core.models import (
     GenerateRequest,
     GenerateResponse,
+    Message,
+    MessageRole,
     RoutingAttempt,
     RoutingDecision,
 )
@@ -21,6 +27,11 @@ from lre.guardrails import ExecutionGuardrails, GuardrailExecution
 from lre.providers.base import ProviderAdapter
 from lre.routing.router import ModelRouter
 
+if TYPE_CHECKING:
+    from lre.context import ContextManager
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +43,7 @@ class ReliabilityEngine:
         router: ModelRouter | None = None,
         max_fallbacks: int = 1,
         guardrails: ExecutionGuardrails | None = None,
+        context_manager: ContextManager | None = None,
     ) -> None:
         if max_fallbacks < 0:
             raise ValueError("max_fallbacks must be non-negative")
@@ -39,12 +51,50 @@ class ReliabilityEngine:
         self._router = router
         self._max_fallbacks = max_fallbacks
         self._guardrails = guardrails or ExecutionGuardrails()
+        self._context_manager = context_manager
+        self._context_locks: weakref.WeakValueDictionary[
+            tuple[str, str],
+            asyncio.Lock,
+        ] = weakref.WeakValueDictionary()
 
     async def generate(
         self,
         request: GenerateRequest,
         *,
         execution: GuardrailExecution | None = None,
+        tenant_id: str | None = None,
+        session_id: str | None = None,
+        context_max_tokens: int | None = None,
+    ) -> GenerateResponse:
+        context_values = (tenant_id, session_id, context_max_tokens)
+        if all(value is None for value in context_values):
+            return await self._generate(request, execution=execution)
+        if any(value is None for value in context_values):
+            raise ValueError(
+                "tenant_id, session_id, and context_max_tokens must be provided together"
+            )
+        if self._context_manager is None:
+            raise ValueError("A context_manager is required for session context")
+        if tenant_id is None or session_id is None or context_max_tokens is None:
+            raise ValueError("Context settings are incomplete")
+
+        key = (tenant_id, session_id)
+        context_lock = self._context_locks.setdefault(key, asyncio.Lock())
+        async with context_lock:
+            return await self._generate(
+                request,
+                execution=execution,
+                context_key=key,
+                context_max_tokens=context_max_tokens,
+            )
+
+    async def _generate(
+        self,
+        request: GenerateRequest,
+        *,
+        execution: GuardrailExecution | None,
+        context_key: tuple[str, str] | None = None,
+        context_max_tokens: int | None = None,
     ) -> GenerateResponse:
         active_execution = execution or self._guardrails.begin()
         task = asyncio.current_task()
@@ -55,26 +105,35 @@ class ReliabilityEngine:
             timeout = asyncio.timeout(active_execution.policy.timeout_seconds)
             try:
                 async with timeout:
+                    if context_key is not None:
+                        guarded_request = await self._prepare_context(
+                            guarded_request,
+                            context_key,
+                            context_max_tokens,
+                        )
                     if self._router is not None:
-                        return await self._generate_with_routing(
+                        response = await self._generate_with_routing(
                             guarded_request,
                             active_execution,
                         )
+                    else:
+                        provider_name = guarded_request.provider
+                        if provider_name is None:
+                            raise ProviderUnavailableError("A provider must be selected")
 
-                    provider_name = guarded_request.provider
-                    if provider_name is None:
-                        raise ProviderUnavailableError("A provider must be selected")
+                        provider = self._providers.get(provider_name)
+                        if provider is None:
+                            raise ProviderUnavailableError(
+                                f"Provider '{provider_name}' is not configured"
+                            )
 
-                    provider = self._providers.get(provider_name)
-                    if provider is None:
-                        raise ProviderUnavailableError(
-                            f"Provider '{provider_name}' is not configured"
-                        )
+                        active_execution.require_cost_tracking(None)
+                        active_execution.before_provider_call()
+                        response = await provider.generate(guarded_request)
+                        active_execution.record_usage(response.usage, None)
 
-                    active_execution.require_cost_tracking(None)
-                    active_execution.before_provider_call()
-                    response = await provider.generate(guarded_request)
-                    active_execution.record_usage(response.usage, None)
+                    if context_key is not None and response.content:
+                        await self._append_response(context_key, response.content)
                     return response
             except TimeoutError:
                 if not timeout.expired():
@@ -90,6 +149,61 @@ class ReliabilityEngine:
         finally:
             if task is not None:
                 active_execution.unregister_task(task)
+
+    async def _prepare_context(
+        self,
+        request: GenerateRequest,
+        context_key: tuple[str, str],
+        max_tokens: int | None,
+    ) -> GenerateRequest:
+        if self._context_manager is None or max_tokens is None:
+            raise ValueError("Context settings are incomplete")
+        prepare = self._context_manager.append_and_compact
+        if self._context_manager.uses_persistent_store:
+            window = await self._run_in_thread(
+                prepare,
+                *context_key,
+                tuple(request.messages),
+                max_tokens=max_tokens,
+            )
+        else:
+            window = prepare(
+                *context_key,
+                tuple(request.messages),
+                max_tokens=max_tokens,
+            )
+        return request.model_copy(update={"messages": list(window.messages)})
+
+    async def _append_response(
+        self,
+        context_key: tuple[str, str],
+        content: str,
+    ) -> None:
+        if self._context_manager is None:
+            raise ValueError("A context_manager is required for session context")
+        append = self._context_manager.append
+        message = Message(role=MessageRole.ASSISTANT, content=content)
+        if self._context_manager.uses_persistent_store:
+            await self._run_in_thread(
+                append,
+                *context_key,
+                message,
+            )
+        else:
+            append(*context_key, message)
+
+    @staticmethod
+    async def _run_in_thread(
+        function: Callable[_P, _T],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> _T:
+        operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            await asyncio.shield(operation)
+            raise
 
     async def _generate_with_routing(
         self,

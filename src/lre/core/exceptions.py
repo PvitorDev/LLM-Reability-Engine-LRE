@@ -22,6 +22,10 @@ class MemoryIntegrityError(ContextError):
     pass
 
 
+class ContextPersistenceError(ContextError):
+    pass
+
+
 class ConfigurationError(LREError):
     pass
 

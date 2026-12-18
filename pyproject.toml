@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "llm-reliability-engine"
 version = "0.1.0"
 description = "Reliability infrastructure for LLM applications"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
   "httpx>=0.28,<1.0",
   "pydantic>=2.10,<3.0",
@@ -37,7 +37,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py313"
 line-length = 100
 src = ["src", "tests"]
 
@@ -45,6 +45,6 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.13"
 strict = true
 files = ["src"]

@@ -1,9 +1,12 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 
+from lre import ContextManager, SQLiteContextStore
 from lre.core.engine import ReliabilityEngine
 from lre.core.exceptions import (
+    ContextBudgetExceededError,
     ExecutionTimeoutError,
     GuardrailViolationError,
     ProviderAuthenticationError,
@@ -260,3 +263,127 @@ async def test_engine_enforces_cost_limit_using_routed_profile() -> None:
 
     assert error.value.code == "max_cost_usd"
     assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_uses_session_context_and_stores_successful_responses() -> None:
+    context_manager = ContextManager(
+        lambda messages: sum(len(message.content) for message in messages)
+    )
+    context_manager.create_session("tenant", "chat")
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine(
+        {"test": provider},
+        context_manager=context_manager,
+    )
+
+    await engine.generate(
+        GenerateRequest(
+            provider="test",
+            messages=[Message(role=MessageRole.USER, content="first")],
+        ),
+        tenant_id="tenant",
+        session_id="chat",
+        context_max_tokens=100,
+    )
+    await engine.generate(
+        GenerateRequest(
+            provider="test",
+            messages=[Message(role=MessageRole.USER, content="second")],
+        ),
+        tenant_id="tenant",
+        session_id="chat",
+        context_max_tokens=100,
+    )
+
+    assert provider.last_request is not None
+    assert [message.content for message in provider.last_request.messages] == [
+        "first",
+        "Generated",
+        "second",
+    ]
+    assert [
+        message.content for message in context_manager.get_messages("tenant", "chat")
+    ] == ["first", "Generated", "second", "Generated"]
+
+
+@pytest.mark.asyncio
+async def test_engine_does_not_call_provider_when_session_context_exceeds_budget() -> None:
+    context_manager = ContextManager(
+        lambda messages: sum(len(message.content) for message in messages)
+    )
+    context_manager.create_session("tenant", "chat")
+    context_manager.append(
+        "tenant",
+        "chat",
+        Message(role=MessageRole.SYSTEM, content="critical"),
+    )
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine(
+        {"test": provider},
+        context_manager=context_manager,
+    )
+
+    with pytest.raises(ContextBudgetExceededError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test",
+                messages=[Message(role=MessageRole.USER, content="new")],
+            ),
+            tenant_id="tenant",
+            session_id="chat",
+            context_max_tokens=3,
+        )
+
+    assert provider.calls == 0
+    assert [
+        message.content for message in context_manager.get_messages("tenant", "chat")
+    ] == ["critical"]
+
+
+@pytest.mark.asyncio
+async def test_engine_requires_complete_context_options() -> None:
+    engine = ReliabilityEngine({"test": FakeProvider("test")})
+
+    with pytest.raises(ValueError, match="provided together"):
+        await engine.generate(
+            GenerateRequest(
+                provider="test",
+                messages=[Message(role=MessageRole.USER, content="Hello")],
+            ),
+            tenant_id="tenant",
+        )
+
+
+@pytest.mark.asyncio
+async def test_engine_can_use_explicitly_persistent_session_context(tmp_path: Path) -> None:
+    def token_counter(messages: tuple[Message, ...]) -> int:
+        return sum(len(message.content) for message in messages)
+
+    store = SQLiteContextStore(tmp_path / "engine-context.sqlite3")
+    context_manager = ContextManager(token_counter, store=store)
+    context_manager.create_session("tenant", "chat")
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine(
+        {"test": provider},
+        context_manager=context_manager,
+    )
+
+    await engine.generate(
+        GenerateRequest(
+            provider="test",
+            messages=[Message(role=MessageRole.USER, content="persist me")],
+        ),
+        tenant_id="tenant",
+        session_id="chat",
+        context_max_tokens=100,
+    )
+
+    restarted_manager = ContextManager(
+        token_counter,
+        store=SQLiteContextStore(tmp_path / "engine-context.sqlite3"),
+    )
+    assert [
+        message.content
+        for message in restarted_manager.get_messages("tenant", "chat")
+    ] == ["persist me", "Generated"]

@@ -4,7 +4,7 @@ Open-source reliability infrastructure for LLM applications.
 
 LLM Reliability Engine (LRE) sits between applications and LLM providers. It is designed to make executions more predictable, efficient and measurable through model routing, guardrails, context management, evaluation, cost tracking and observability.
 
-> Current development status: Phase 3 (Context & Memory Engine), in progress.
+> Current development status: Phase 3 (Context & Memory Engine), completed. Phase 4 has not started.
 
 ## Implemented
 
@@ -17,7 +17,7 @@ LLM Reliability Engine (LRE) sits between applications and LLM providers. It is 
 - Controlled fallback for provider timeouts, rate limits and availability failures
 - Execution limits for iterations, provider/tool calls, tokens, cost and elapsed time
 - Repeated-request detection, explicit interruption and Pydantic tool-argument validation
-- In-memory context sessions with injected token counting, priority-based compaction and critical-message integrity checks
+- Context sessions integrated with the engine, deterministic priority-based compaction, critical-message integrity checks, configurable retention, and opt-in SQLite persistence
 - FastAPI application with `/health`
 - Structured logging setup
 - Specific exception types
@@ -27,7 +27,7 @@ Live calls to OpenAI and Ollama are optional and were not needed to run the test
 
 ## Requirements
 
-- Python 3.12+
+- Python 3.13+ (Python 3.12 and earlier are not supported)
 - pip
 
 ## Installation

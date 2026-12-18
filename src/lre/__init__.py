@@ -1,8 +1,10 @@
-from lre.context import ContextManager, ContextWindow
+from lre.context import ContextManager, ContextWindow, RetentionPolicy
+from lre.context_storage import ContextStore, SQLiteContextStore
 from lre.core.engine import ReliabilityEngine
 from lre.core.exceptions import (
     ContextBudgetExceededError,
     ContextError,
+    ContextPersistenceError,
     ContextSessionAlreadyExistsError,
     ContextSessionNotFoundError,
     MemoryIntegrityError,
@@ -20,9 +22,11 @@ __all__ = [
     "ContextBudgetExceededError",
     "ContextError",
     "ContextManager",
+    "ContextPersistenceError",
     "ContextSessionAlreadyExistsError",
     "ContextSessionNotFoundError",
     "ContextWindow",
+    "ContextStore",
     "ExecutionGuardrails",
     "GuardrailExecution",
     "GuardrailPolicy",
@@ -30,6 +34,8 @@ __all__ = [
     "ModelRouter",
     "MemoryIntegrityError",
     "ReliabilityEngine",
+    "RetentionPolicy",
+    "SQLiteContextStore",
     "ToolCall",
     "ToolDefinition",
 ]

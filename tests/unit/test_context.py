@@ -1,11 +1,14 @@
+import json
 import logging
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from lre import ContextManager
+from lre import ContextManager, RetentionPolicy, SQLiteContextStore
 from lre.core.exceptions import (
     ContextBudgetExceededError,
+    ContextPersistenceError,
     ContextSessionAlreadyExistsError,
     ContextSessionNotFoundError,
     MemoryIntegrityError,
@@ -259,6 +262,202 @@ def test_recovered_instructions_cannot_change_budget_or_critical_items() -> None
     assert window.token_count == 2
     assert window.omitted_message_ids == (injection_id,)
     assert critical_id not in window.omitted_message_ids
+
+
+def test_retention_keeps_critical_and_high_priority_messages(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="lre.context")
+    manager = ContextManager(
+        _count_characters,
+        retention_policy=RetentionPolicy(max_messages=2),
+    )
+    manager.create_session("tenant", "session")
+    manager.append("tenant", "session", _message(MessageRole.SYSTEM, "S"))
+    old_id = manager.append("tenant", "session", _message(MessageRole.USER, "old"))
+    manager.append(
+        "tenant",
+        "session",
+        _message(MessageRole.ASSISTANT, "high"),
+        priority=2,
+    )
+
+    assert [
+        message.content for message in manager.get_messages("tenant", "session")
+    ] == ["S", "high"]
+    assert f"id={old_id} reason=retention_limit" in caplog.text
+    assert "old" not in caplog.text
+
+
+def test_retention_never_discards_critical_items_to_meet_the_message_limit() -> None:
+    manager = ContextManager(
+        _count_characters,
+        retention_policy=RetentionPolicy(max_messages=1),
+    )
+    manager.create_session("tenant", "session")
+    manager.append("tenant", "session", _message(MessageRole.SYSTEM, "S"))
+    manager.append(
+        "tenant",
+        "session",
+        _message(MessageRole.USER, "C"),
+        critical=True,
+    )
+
+    assert [
+        message.content for message in manager.get_messages("tenant", "session")
+    ] == ["S", "C"]
+
+
+def test_ttl_purge_discards_expired_noncritical_items_only(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="lre.context")
+    current_time = 100.0
+    monkeypatch.setattr("lre.context.time.time", lambda: current_time)
+    manager = ContextManager(
+        _count_characters,
+        retention_policy=RetentionPolicy(max_age_seconds=10),
+    )
+    manager.create_session("tenant", "session")
+    manager.append("tenant", "session", _message(MessageRole.SYSTEM, "S"))
+    expired_id = manager.append(
+        "tenant",
+        "session",
+        _message(MessageRole.USER, "expired-content"),
+    )
+    current_time = 111.0
+
+    assert manager.purge_expired("tenant", "session") == (expired_id,)
+    assert [
+        message.content for message in manager.get_messages("tenant", "session")
+    ] == ["S"]
+    assert f"id={expired_id} reason=retention_ttl" in caplog.text
+    assert "expired-content" not in caplog.text
+
+
+def test_append_and_compact_does_not_mutate_memory_when_critical_budget_fails() -> None:
+    manager = ContextManager(_count_characters)
+    manager.create_session("tenant", "session")
+    manager.append("tenant", "session", _message(MessageRole.SYSTEM, "S"))
+
+    with pytest.raises(ContextBudgetExceededError):
+        manager.append_and_compact(
+            "tenant",
+            "session",
+            (_message(MessageRole.SYSTEM, "too long"),),
+            max_tokens=4,
+        )
+
+    assert [
+        message.content for message in manager.get_messages("tenant", "session")
+    ] == ["S"]
+
+
+def test_sqlite_context_store_persists_and_isolates_sessions(tmp_path: Path) -> None:
+    store = SQLiteContextStore(tmp_path / "context.sqlite3")
+    manager = ContextManager(_count_characters, store=store)
+    manager.create_session("tenant-a", "shared")
+    manager.create_session("tenant-b", "shared")
+    manager.append(
+        "tenant-a",
+        "shared",
+        _message(MessageRole.SYSTEM, "private-a"),
+    )
+    manager.append("tenant-b", "shared", _message(MessageRole.USER, "private-b"))
+
+    restarted_manager = ContextManager(
+        _count_characters,
+        store=SQLiteContextStore(tmp_path / "context.sqlite3"),
+    )
+
+    assert [
+        message.content
+        for message in restarted_manager.get_messages("tenant-a", "shared")
+    ] == ["private-a"]
+    assert [
+        message.content
+        for message in restarted_manager.get_messages("tenant-b", "shared")
+    ] == ["private-b"]
+    assert restarted_manager.verify_integrity("tenant-a", "shared")
+
+    restarted_manager.delete_session("tenant-a", "shared")
+    with pytest.raises(ContextSessionNotFoundError):
+        restarted_manager.get_messages("tenant-a", "shared")
+    assert [
+        message.content
+        for message in restarted_manager.get_messages("tenant-b", "shared")
+    ] == ["private-b"]
+
+
+def test_context_is_not_persisted_without_an_explicit_store() -> None:
+    manager = ContextManager(_count_characters)
+    manager.create_session("tenant", "session")
+    manager.append("tenant", "session", _message(MessageRole.USER, "ephemeral"))
+
+    restarted_manager = ContextManager(_count_characters)
+
+    with pytest.raises(ContextSessionNotFoundError):
+        restarted_manager.get_messages("tenant", "session")
+
+
+def test_sqlite_context_store_rejects_malformed_persisted_state(tmp_path: Path) -> None:
+    store = SQLiteContextStore(tmp_path / "context.sqlite3")
+    store.save_session("tenant", "session", "{malformed")
+    manager = ContextManager(_count_characters, store=store)
+
+    with pytest.raises(MemoryIntegrityError, match="malformed"):
+        manager.get_messages("tenant", "session")
+
+
+def test_sqlite_context_store_detects_altered_critical_memory(tmp_path: Path) -> None:
+    store = SQLiteContextStore(tmp_path / "context.sqlite3")
+    manager = ContextManager(_count_characters, store=store)
+    manager.create_session("tenant", "session")
+    manager.append("tenant", "session", _message(MessageRole.SYSTEM, "original"))
+    persisted_state = store.load_session("tenant", "session")
+    assert persisted_state is not None
+    decoded_state = json.loads(persisted_state)
+    decoded_state["records"][0]["serialized_message"] = _message(
+        MessageRole.SYSTEM,
+        "altered",
+    ).model_dump_json()
+    store.save_session("tenant", "session", json.dumps(decoded_state))
+
+    restarted_manager = ContextManager(_count_characters, store=store)
+    with pytest.raises(MemoryIntegrityError, match="failed integrity verification"):
+        restarted_manager.verify_integrity("tenant", "session")
+
+
+def test_failed_persistence_does_not_change_session_memory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SQLiteContextStore(tmp_path / "context.sqlite3")
+    manager = ContextManager(_count_characters, store=store)
+    manager.create_session("tenant", "session")
+    manager.append("tenant", "session", _message(MessageRole.USER, "before"))
+
+    def fail_save(
+        _store: SQLiteContextStore,
+        _tenant_id: str,
+        _session_id: str,
+        _serialized_state: str,
+    ) -> None:
+        raise ContextPersistenceError("test storage failure")
+
+    monkeypatch.setattr(SQLiteContextStore, "save_session", fail_save)
+    with pytest.raises(ContextPersistenceError, match="storage failure"):
+        manager.append("tenant", "session", _message(MessageRole.USER, "after"))
+
+    assert [
+        message.content for message in manager.get_messages("tenant", "session")
+    ] == ["before"]
+
+
+def test_sqlite_context_store_reports_storage_failures(tmp_path: Path) -> None:
+    with pytest.raises(ContextPersistenceError, match="initialize"):
+        SQLiteContextStore(tmp_path / "missing" / "context.sqlite3")
 
 
 def test_unknown_sessions_and_invalid_token_counts_are_reported() -> None:
