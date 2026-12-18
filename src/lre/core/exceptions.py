@@ -2,6 +2,26 @@ class LREError(Exception):
     pass
 
 
+class ContextError(LREError):
+    pass
+
+
+class ContextBudgetExceededError(ContextError):
+    pass
+
+
+class ContextSessionAlreadyExistsError(ContextError):
+    pass
+
+
+class ContextSessionNotFoundError(ContextError):
+    pass
+
+
+class MemoryIntegrityError(ContextError):
+    pass
+
+
 class ConfigurationError(LREError):
     pass
 

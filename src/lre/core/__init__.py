@@ -1,11 +1,16 @@
 from lre.core.engine import ReliabilityEngine
 from lre.core.exceptions import (
     ConfigurationError,
+    ContextBudgetExceededError,
+    ContextError,
+    ContextSessionAlreadyExistsError,
+    ContextSessionNotFoundError,
     ExecutionInterruptedError,
     ExecutionTimeoutError,
     GuardrailConfigurationError,
     GuardrailViolationError,
     LREError,
+    MemoryIntegrityError,
     ModelRoutingError,
     ProviderAuthenticationError,
     ProviderError,
@@ -31,6 +36,10 @@ from lre.core.models import (
 
 __all__ = [
     "ConfigurationError",
+    "ContextBudgetExceededError",
+    "ContextError",
+    "ContextSessionAlreadyExistsError",
+    "ContextSessionNotFoundError",
     "ExecutionStatus",
     "ExecutionInterruptedError",
     "ExecutionTimeoutError",
@@ -39,6 +48,7 @@ __all__ = [
     "GuardrailConfigurationError",
     "GuardrailViolationError",
     "LREError",
+    "MemoryIntegrityError",
     "Message",
     "ModelRoutingError",
     "ProviderAuthenticationError",
