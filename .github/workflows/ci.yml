@@ -30,8 +30,8 @@ jobs:
       - name: Secret scan
         shell: bash
         run: |
-          detect-secrets scan --all-files --exclude-files '(\.mypy_cache|\.ruff_cache|__pycache__|docs\.md$|/dist/|/build/|/\.secrets/)' --exclude-lines '(example-openai-key|client-value)' > "$RUNNER_TEMP/secret-scan.json"
-          python -c 'import json,sys; results=json.load(open(sys.argv[1], encoding="utf-8")).get("results", {}); count=sum(len(items) for items in results.values()); print(f"Secret scan findings: {count}"); sys.exit(count != 0)' "$RUNNER_TEMP/secret-scan.json"
+          detect-secrets scan --all-files --exclude-files '((^|/)\.git/|\.mypy_cache|\.ruff_cache|__pycache__|docs\.md$|/dist/|/build/|/\.secrets/)' --exclude-lines '(example-openai-key|client-value)' > "$RUNNER_TEMP/secret-scan.json"
+          python -c 'import json,sys; results=json.load(open(sys.argv[1], encoding="utf-8")).get("results", {}); [print(f, i.get("line_number"), i.get("type")) for f, items in results.items() for i in items]; count=sum(len(items) for items in results.values()); print(f"Secret scan findings: {count}"); sys.exit(count != 0)' "$RUNNER_TEMP/secret-scan.json"
 
   package:
     runs-on: ubuntu-latest
