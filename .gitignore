@@ -42,3 +42,9 @@ Desktop.ini
 AGENT.md
 docs.md
 frameworl_security.md
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
