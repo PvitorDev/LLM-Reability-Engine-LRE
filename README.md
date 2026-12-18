@@ -35,8 +35,12 @@ Live calls to OpenAI and Ollama are optional and were not needed to run the test
 python -m venv .venv
 .\\.venv\\Scripts\\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,server]"
 ```
+
+For the Embedded SDK only, install the base package with `python -m pip install .`.
+Install the Standalone API with `python -m pip install ".[server]"`; development
+tools are available through `python -m pip install ".[dev]"`.
 
 ## Run locally
 
@@ -68,6 +72,7 @@ Environment variables are loaded once through `LRESettings`.
 | `LRE_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL |
 | `LRE_OLLAMA_MODEL` | unset | Optional default Ollama model |
 | `LRE_PROVIDER_TIMEOUT_SECONDS` | `30` | HTTP timeout for provider requests |
+| `LRE_PROVIDER_MAX_RESPONSE_BYTES` | `10485760` | Maximum provider response size (10 MiB) |
 
 You can copy [`.env.example`](.env.example) to `.env` and fill in the provider values you use. Never commit `.env` or real credentials.
 
@@ -139,6 +144,11 @@ provider responses with usage data. Tool calls can be structurally validated aga
 declared Pydantic argument models; this does not execute tools or grant business
 authorization. Each `generate` call creates an isolated execution automatically when
 an execution is not supplied.
+
+Token and cost limits are checked against usage reported by the provider after the
+call. There is no pre-call input-token ceiling: reliable input estimates depend on
+provider/model-specific tokenization, which the current provider contract does not
+expose.
 
 ## Architecture
 
