@@ -176,4 +176,6 @@ Detailed product and phase requirements are documented in [docs.md](docs.md).
 
 ## License
 
-License not yet selected for publication.
+This project is licensed under the Apache License 2.0.
+
+See the [LICENSE](LICENSE) file for details.
