@@ -24,6 +24,7 @@ class LRESettings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str | None = None
     provider_timeout_seconds: float = Field(default=30.0, gt=0)
+    provider_max_response_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
 
 
 @lru_cache

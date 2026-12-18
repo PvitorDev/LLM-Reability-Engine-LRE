@@ -10,6 +10,7 @@ def test_settings_use_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LRE_ENVIRONMENT", raising=False)
     monkeypatch.delenv("LRE_PORT", raising=False)
     monkeypatch.delenv("LRE_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("LRE_PROVIDER_MAX_RESPONSE_BYTES", raising=False)
 
     settings = LRESettings()
 
@@ -17,16 +18,19 @@ def test_settings_use_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.environment == "development"
     assert settings.port == 8000
     assert settings.log_level == "INFO"
+    assert settings.provider_max_response_bytes == 10 * 1024 * 1024
 
 
 def test_settings_read_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LRE_APP_NAME", "Test Engine")
     monkeypatch.setenv("LRE_PORT", "9123")
+    monkeypatch.setenv("LRE_PROVIDER_MAX_RESPONSE_BYTES", "2048")
 
     settings = LRESettings()
 
     assert settings.app_name == "Test Engine"
     assert settings.port == 9123
+    assert settings.provider_max_response_bytes == 2048
 
 
 @pytest.mark.asyncio

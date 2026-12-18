@@ -30,6 +30,10 @@ class ProviderResponseError(ProviderError):
     pass
 
 
+class ProviderResponseTooLargeError(ProviderResponseError):
+    pass
+
+
 class ProviderFallbackError(ProviderError):
     pass
 

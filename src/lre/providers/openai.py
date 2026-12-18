@@ -36,11 +36,17 @@ class OpenAIProvider(HTTPProviderAdapter):
         default_model: str | None = None,
         timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
+        max_response_bytes: int = 10 * 1024 * 1024,
     ) -> None:
         self._api_key = api_key if isinstance(api_key, SecretStr) else SecretStr(api_key)
         if not self._api_key.get_secret_value().strip():
             raise ConfigurationError("OpenAI API key must not be empty")
-        super().__init__(base_url=base_url, timeout=timeout, client=client)
+        super().__init__(
+            base_url=base_url,
+            timeout=timeout,
+            client=client,
+            max_response_bytes=max_response_bytes,
+        )
         self._default_model = default_model
 
     async def generate(self, request: GenerateRequest) -> GenerateResponse:

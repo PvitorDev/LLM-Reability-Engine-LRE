@@ -27,8 +27,14 @@ class OllamaProvider(HTTPProviderAdapter):
         default_model: str | None = None,
         timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
+        max_response_bytes: int = 10 * 1024 * 1024,
     ) -> None:
-        super().__init__(base_url=base_url, timeout=timeout, client=client)
+        super().__init__(
+            base_url=base_url,
+            timeout=timeout,
+            client=client,
+            max_response_bytes=max_response_bytes,
+        )
         self._default_model = default_model
 
     async def generate(self, request: GenerateRequest) -> GenerateResponse:

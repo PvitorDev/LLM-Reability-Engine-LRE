@@ -11,6 +11,7 @@ def create_providers(settings: LRESettings | None = None) -> dict[str, ProviderA
             base_url=configured.ollama_base_url,
             default_model=configured.ollama_model or None,
             timeout=configured.provider_timeout_seconds,
+            max_response_bytes=configured.provider_max_response_bytes,
         )
     }
 
@@ -21,6 +22,7 @@ def create_providers(settings: LRESettings | None = None) -> dict[str, ProviderA
             base_url=configured.openai_base_url,
             default_model=configured.openai_model or None,
             timeout=configured.provider_timeout_seconds,
+            max_response_bytes=configured.provider_max_response_bytes,
         )
 
     return providers
