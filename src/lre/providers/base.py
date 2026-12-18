@@ -1,6 +1,8 @@
 from abc import ABC, abstractmethod
+from collections.abc import AsyncGenerator
 
-from lre.core.models import GenerateRequest, GenerateResponse
+from lre.core.exceptions import ProviderStreamingUnsupportedError
+from lre.core.models import GenerateRequest, GenerateResponse, GenerateStreamEvent
 
 
 class ProviderAdapter(ABC):
@@ -15,3 +17,11 @@ class ProviderAdapter(ABC):
 
     async def aclose(self) -> None:
         return None
+
+    def generate_stream(
+        self,
+        request: GenerateRequest,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        raise ProviderStreamingUnsupportedError(
+            f"Provider '{self.name}' does not implement streaming"
+        )

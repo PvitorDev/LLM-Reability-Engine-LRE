@@ -45,7 +45,7 @@ async def test_openai_provider_maps_chat_response_and_usage() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAIProvider(
-            api_key="test-secret",
+            api_key="example-openai-key",
             base_url="https://openai.test/v1",
             client=client,
         )
@@ -56,7 +56,7 @@ async def test_openai_provider_maps_chat_response_and_usage() -> None:
     assert response.usage.input_tokens == 4
     assert response.usage.output_tokens == 3
     assert received["url"] == "https://openai.test/v1/chat/completions"
-    assert received["authorization"] == "Bearer test-secret"
+    assert received["authorization"] == "Bearer example-openai-key"
     assert received["model"] == "test-model"
 
 
@@ -72,11 +72,89 @@ async def test_openai_provider_keeps_unreported_usage_unknown() -> None:
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAIProvider(api_key="test-secret", client=client)
+        provider = OpenAIProvider(api_key="example-openai-key", client=client)
         response = await provider.generate(_request())
 
     assert response.usage.input_tokens is None
     assert response.usage.output_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_streams_content_and_final_usage() -> None:
+    received: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        received["stream"] = payload["stream"]
+        received["stream_options"] = payload["stream_options"]
+        received["authorization"] = request.headers["Authorization"]
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"model":"test-model","choices":[{"delta":{"content":"Hello"}}]}\n\n'
+                'data: {"model":"test-model","choices":[],"usage":'
+                '{"prompt_tokens":4,"completion_tokens":2}}\n\n'
+                "data: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAIProvider(api_key="example-openai-key", client=client)
+        events = [event async for event in provider.generate_stream(_request())]
+
+    assert [event.content for event in events if event.event_type == "chunk"] == [
+        "Hello"
+    ]
+    completion = events[-1]
+    assert completion.event_type == "completed"
+    assert completion.usage is not None
+    assert completion.usage.input_tokens == 4
+    assert completion.usage.output_tokens == 2
+    assert received == {
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "authorization": "Bearer example-openai-key",
+    }
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_rejects_stream_without_done_marker() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text='data: {"model":"test-model","choices":[]}\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAIProvider(api_key="example-openai-key", client=client)
+
+        with pytest.raises(ProviderResponseError, match="ended before completion"):
+            _ = [event async for event in provider.generate_stream(_request())]
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_enforces_stream_response_size_limit() -> None:
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"data: " + b"x" * 256
+
+        async def aclose(self) -> None:
+            return None
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=OversizedStream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAIProvider(
+            api_key="example-openai-key",
+            client=client,
+            max_response_bytes=128,
+        )
+
+        with pytest.raises(ProviderResponseTooLargeError, match="size limit"):
+            _ = [event async for event in provider.generate_stream(_request())]
 
 
 @pytest.mark.asyncio
@@ -110,6 +188,38 @@ async def test_ollama_provider_maps_chat_response_and_options() -> None:
     assert response.usage.output_tokens == 5
     assert received["url"] == "https://ollama.test/api/chat"
     assert received["options"] == '{"num_predict": 25, "temperature": 0.2}'
+
+
+@pytest.mark.asyncio
+async def test_ollama_provider_streams_content_and_final_usage() -> None:
+    received: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        received["stream"] = payload["stream"]
+        return httpx.Response(
+            200,
+            text=(
+                '{"model":"test-model","message":{"content":"Hello"},"done":false}\n'
+                '{"model":"test-model","message":{"content":""},"done":true,'
+                '"prompt_eval_count":5,"eval_count":3}\n'
+            ),
+            headers={"content-type": "application/x-ndjson"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OllamaProvider(base_url="https://ollama.test", client=client)
+        events = [event async for event in provider.generate_stream(_request())]
+
+    assert [event.content for event in events if event.event_type == "chunk"] == [
+        "Hello"
+    ]
+    completion = events[-1]
+    assert completion.event_type == "completed"
+    assert completion.usage is not None
+    assert completion.usage.input_tokens == 5
+    assert completion.usage.output_tokens == 3
+    assert received["stream"] is True
 
 
 @pytest.mark.asyncio
@@ -148,7 +258,7 @@ async def test_openai_provider_classifies_http_errors(
         return httpx.Response(status_code, json={"error": "details are not exposed"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAIProvider(api_key="test-secret", client=client)
+        provider = OpenAIProvider(api_key="example-openai-key", client=client)
 
         with pytest.raises(exception_type):
             await provider.generate(_request())
@@ -160,7 +270,7 @@ async def test_openai_provider_rejects_malformed_completion() -> None:
         return httpx.Response(200, json={"choices": []})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = OpenAIProvider(api_key="test-secret", client=client)
+        provider = OpenAIProvider(api_key="example-openai-key", client=client)
 
         with pytest.raises(ProviderResponseError):
             await provider.generate(_request())
@@ -174,7 +284,7 @@ async def test_openai_provider_rejects_malformed_completion() -> None:
         "http://openai.test/v1",
         "http://127.0.0.2:11434",
         "https://",
-        "https://user:password@openai.test/v1",
+        "https://user@openai.test/v1",
         "https://openai.test/v1?token=secret",
         "https://bad host/v1",
         "https://openai.test:invalid/v1",
@@ -183,7 +293,7 @@ async def test_openai_provider_rejects_malformed_completion() -> None:
 )
 def test_provider_rejects_invalid_or_insecure_base_urls(base_url: str) -> None:
     with pytest.raises(ConfigurationError):
-        OpenAIProvider(api_key="test-secret", base_url=base_url)
+        OpenAIProvider(api_key="example-openai-key", base_url=base_url)
 
 
 @pytest.mark.parametrize(
@@ -196,14 +306,14 @@ def test_provider_rejects_invalid_or_insecure_base_urls(base_url: str) -> None:
     ],
 )
 def test_provider_accepts_https_or_explicit_loopback(base_url: str) -> None:
-    provider = OpenAIProvider(api_key="test-secret", base_url=base_url)
+    provider = OpenAIProvider(api_key="example-openai-key", base_url=base_url)
 
     assert provider._base_url == base_url
 
 
 def test_provider_rejects_non_positive_response_limit() -> None:
     with pytest.raises(ConfigurationError, match="must be positive"):
-        OpenAIProvider(api_key="test-secret", max_response_bytes=0)
+        OpenAIProvider(api_key="example-openai-key", max_response_bytes=0)
 
 
 @pytest.mark.asyncio
@@ -219,7 +329,7 @@ async def test_provider_rejects_response_larger_than_configured_limit() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAIProvider(
-            api_key="test-secret",
+            api_key="example-openai-key",
             client=client,
             max_response_bytes=128,
         )
@@ -244,7 +354,7 @@ async def test_provider_rejects_chunked_response_larger_than_configured_limit() 
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAIProvider(
-            api_key="test-secret",
+            api_key="example-openai-key",
             client=client,
             max_response_bytes=128,
         )
@@ -265,7 +375,7 @@ async def test_provider_does_not_follow_redirects_even_with_shared_client() -> N
         transport=httpx.MockTransport(handler),
         follow_redirects=True,
     ) as client:
-        provider = OpenAIProvider(api_key="test-secret", client=client)
+        provider = OpenAIProvider(api_key="example-openai-key", client=client)
 
         with pytest.raises(ProviderError, match="redirects are not followed"):
             await provider.generate(_request())

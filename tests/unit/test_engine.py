@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import AsyncGenerator
 from pathlib import Path
 
 import pytest
@@ -10,12 +11,14 @@ from lre.core.exceptions import (
     ExecutionTimeoutError,
     GuardrailViolationError,
     ProviderAuthenticationError,
+    ProviderStreamingUnsupportedError,
     ProviderUnavailableError,
 )
 from lre.core.models import (
     ExecutionStatus,
     GenerateRequest,
     GenerateResponse,
+    GenerateStreamEvent,
     Message,
     MessageRole,
     Usage,
@@ -100,6 +103,76 @@ class FakeProvider(ProviderAdapter):
             model=request.model or "test-model",
             status=ExecutionStatus.COMPLETED,
             usage=self.usage,
+        )
+
+    async def generate_stream(
+        self,
+        request: GenerateRequest,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        self.calls += 1
+        self.last_request = request
+        if self.delay_seconds:
+            await asyncio.sleep(self.delay_seconds)
+        if self.error is not None:
+            raise self.error
+        yield GenerateStreamEvent(
+            event_type="chunk",
+            provider=self.name,
+            model=request.model or "test-model",
+            content="Generated",
+        )
+        yield GenerateStreamEvent(
+            event_type="completed",
+            provider=self.name,
+            model=request.model or "test-model",
+            usage=self.usage,
+        )
+
+
+class CancellableStreamProvider(FakeProvider):
+    closed = False
+
+    async def generate_stream(
+        self,
+        request: GenerateRequest,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        try:
+            yield GenerateStreamEvent(
+                event_type="chunk",
+                provider=self.name,
+                model=request.model or "test-model",
+                content="partial",
+            )
+            await asyncio.Event().wait()
+        finally:
+            self.closed = True
+
+
+class PartialFailureStreamProvider(FakeProvider):
+    async def generate_stream(
+        self,
+        request: GenerateRequest,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        yield GenerateStreamEvent(
+            event_type="chunk",
+            provider=self.name,
+            model=request.model or "test-model",
+            content="partial",
+        )
+        raise ProviderUnavailableError("stream interrupted")
+
+
+class GenerateOnlyProvider(ProviderAdapter):
+    @property
+    def name(self) -> str:
+        return "legacy"
+
+    async def generate(self, request: GenerateRequest) -> GenerateResponse:
+        return GenerateResponse(
+            content="Generated",
+            provider=self.name,
+            model=request.model or "test-model",
+            status=ExecutionStatus.COMPLETED,
         )
 
 
@@ -217,6 +290,140 @@ async def test_engine_caps_output_and_accounts_for_usage() -> None:
     assert provider.last_request is not None
     assert provider.last_request.max_tokens == 12
     assert execution.total_tokens == 7
+
+
+@pytest.mark.asyncio
+async def test_engine_stream_accounts_for_usage_after_completion() -> None:
+    provider = FakeProvider("test", usage=Usage(input_tokens=4, output_tokens=3))
+    execution = ExecutionGuardrails(
+        GuardrailPolicy(max_output_tokens=12, max_total_tokens=20)
+    ).begin()
+    engine = ReliabilityEngine({"test": provider})
+
+    events = [
+        event
+        async for event in engine.generate_stream(
+            GenerateRequest(
+                provider="test",
+                messages=[Message(role=MessageRole.USER, content="Hello")],
+            ),
+            execution=execution,
+        )
+    ]
+
+    assert [event.event_type for event in events] == ["chunk", "completed"]
+    assert events[0].content == "Generated"
+    assert execution.total_tokens == 7
+    assert provider.last_request is not None
+    assert provider.last_request.max_tokens == 12
+
+
+@pytest.mark.asyncio
+async def test_engine_stream_falls_back_before_returning_content() -> None:
+    unavailable = FakeProvider("first", ProviderUnavailableError("offline"))
+    available = FakeProvider("second", usage=Usage(input_tokens=2, output_tokens=1))
+    engine = ReliabilityEngine(
+        {"first": unavailable, "second": available},
+        router=ModelRouter(
+            [_profile("first", "cheap", 0), _profile("second", "backup", 1)]
+        ),
+    )
+
+    events = [
+        event
+        async for event in engine.generate_stream(
+            GenerateRequest(
+                messages=[Message(role=MessageRole.USER, content="Hello")]
+            )
+        )
+    ]
+
+    assert [event.event_type for event in events] == ["chunk", "completed"]
+    decision = events[-1].routing_decision
+    assert decision is not None
+    assert decision.selected_provider == "second"
+    assert [attempt.outcome for attempt in decision.attempts] == [
+        "failed",
+        "succeeded",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_engine_stream_does_not_fallback_after_content_is_emitted() -> None:
+    interrupted = PartialFailureStreamProvider("first")
+    backup = FakeProvider("second")
+    engine = ReliabilityEngine(
+        {"first": interrupted, "second": backup},
+        router=ModelRouter(
+            [_profile("first", "cheap", 0), _profile("second", "backup", 1)]
+        ),
+    )
+    events: list[GenerateStreamEvent] = []
+
+    with pytest.raises(ProviderUnavailableError, match="stream interrupted"):
+        async for event in engine.generate_stream(
+            GenerateRequest(
+                messages=[Message(role=MessageRole.USER, content="Hello")]
+            )
+        ):
+            events.append(event)
+
+    assert [event.content for event in events] == ["partial"]
+    assert backup.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_engine_stream_timeout_raises_guardrail_error() -> None:
+    provider = FakeProvider("test", delay_seconds=0.1)
+    engine = ReliabilityEngine(
+        {"test": provider},
+        guardrails=ExecutionGuardrails(GuardrailPolicy(timeout_seconds=0.01)),
+    )
+
+    with pytest.raises(ExecutionTimeoutError):
+        _ = [
+            event
+            async for event in engine.generate_stream(
+                GenerateRequest(
+                    provider="test",
+                    messages=[Message(role=MessageRole.USER, content="Hello")],
+                )
+            )
+        ]
+
+
+@pytest.mark.asyncio
+async def test_engine_closes_provider_stream_when_consumer_stops_early() -> None:
+    provider = CancellableStreamProvider("test")
+    engine = ReliabilityEngine({"test": provider})
+    stream = engine.generate_stream(
+        GenerateRequest(
+            provider="test",
+            messages=[Message(role=MessageRole.USER, content="Hello")],
+        )
+    )
+
+    first_event = await anext(stream)
+    await stream.aclose()
+
+    assert first_event.content == "partial"
+    assert provider.closed
+
+
+@pytest.mark.asyncio
+async def test_engine_reports_unsupported_stream_for_legacy_provider() -> None:
+    engine = ReliabilityEngine({"legacy": GenerateOnlyProvider()})
+
+    with pytest.raises(ProviderStreamingUnsupportedError):
+        _ = [
+            event
+            async for event in engine.generate_stream(
+                GenerateRequest(
+                    provider="legacy",
+                    messages=[Message(role=MessageRole.USER, content="Hello")],
+                )
+            )
+        ]
 
 
 @pytest.mark.asyncio

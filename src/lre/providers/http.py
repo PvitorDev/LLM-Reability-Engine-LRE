@@ -1,6 +1,7 @@
 import ipaddress
 import json
 import re
+from collections.abc import AsyncGenerator
 from urllib.parse import urlsplit
 
 import httpx
@@ -134,6 +135,10 @@ class HTTPProviderAdapter(ProviderAdapter):
                             f"{self.name} response exceeded the configured size limit"
                         )
                     body.extend(chunk)
+        except httpx.DecodingError as exc:
+            raise ProviderResponseError(
+                f"{self.name} returned invalid response encoding"
+            ) from exc
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(f"{self.name} request timed out") from exc
         except httpx.RequestError as exc:
@@ -143,6 +148,68 @@ class HTTPProviderAdapter(ProviderAdapter):
             return json.loads(body)
         except (UnicodeDecodeError, ValueError) as exc:
             raise ProviderResponseError(f"{self.name} returned invalid JSON") from exc
+
+    async def post_stream_lines(
+        self,
+        path: str,
+        payload: dict[str, object],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> AsyncGenerator[str]:
+        try:
+            async with self._client.stream(
+                "POST",
+                f"{self._base_url}{path}",
+                json=payload,
+                headers=headers,
+                follow_redirects=False,
+            ) as response:
+                self._raise_for_status(response)
+                content_length = response.headers.get("content-length")
+                if content_length is not None:
+                    try:
+                        if int(content_length) > self._max_response_bytes:
+                            raise ProviderResponseTooLargeError(
+                                f"{self.name} response exceeded the configured size limit"
+                            )
+                    except ValueError as exc:
+                        raise ProviderResponseError(
+                            f"{self.name} returned an invalid Content-Length"
+                        ) from exc
+
+                buffered = bytearray()
+                total_bytes = 0
+                async for chunk in response.aiter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > self._max_response_bytes:
+                        raise ProviderResponseTooLargeError(
+                            f"{self.name} response exceeded the configured size limit"
+                        )
+                    buffered.extend(chunk)
+                    while b"\n" in buffered:
+                        line, _, remainder = buffered.partition(b"\n")
+                        buffered = bytearray(remainder)
+                        try:
+                            yield line.rstrip(b"\r").decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise ProviderResponseError(
+                                f"{self.name} returned invalid streaming text"
+                            ) from exc
+                if buffered:
+                    try:
+                        yield buffered.rstrip(b"\r").decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ProviderResponseError(
+                            f"{self.name} returned invalid streaming text"
+                        ) from exc
+        except httpx.DecodingError as exc:
+            raise ProviderResponseError(
+                f"{self.name} returned invalid streaming encoding"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError(f"{self.name} request timed out") from exc
+        except httpx.RequestError as exc:
+            raise ProviderUnavailableError(f"{self.name} could not be reached") from exc
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         status_code = response.status_code
