@@ -3,17 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
-from lre.api.middleware import RequestSizeLimitMiddleware
+from lre.api.middleware import BearerMiddleware, RequestSizeLimitMiddleware
 from lre.api.schemas import ApiGenerateRequest
 from lre.config.settings import LRESettings, get_settings
 from lre.core.engine import ReliabilityEngine
@@ -89,10 +87,8 @@ def create_app(
     @application.get("/health")
     async def health(
         request: Request,
-        authorization: Annotated[str | None, Header()] = None,
     ) -> dict[str, str]:
         settings_for_health = _settings_for_request(request)
-        _authenticate(authorization, settings_for_health)
         return {
             "status": "ok",
             "app_name": settings_for_health.app_name,
@@ -103,10 +99,8 @@ def create_app(
     async def generate(
         body: ApiGenerateRequest,
         request: Request,
-        authorization: Annotated[str | None, Header()] = None,
     ) -> GenerateResponse:
         settings_for_generation = _settings_for_request(request)
-        _authenticate(authorization, settings_for_generation)
         engine = _engine_for_request(request)
         semaphore = _semaphore_for_request(request)
         async with semaphore:
@@ -129,10 +123,8 @@ def create_app(
     async def generate_stream(
         body: ApiGenerateRequest,
         request: Request,
-        authorization: Annotated[str | None, Header()] = None,
     ) -> StreamingResponse:
         settings_for_streaming = _settings_for_request(request)
-        _authenticate(authorization, settings_for_streaming)
         engine = _engine_for_request(request)
         semaphore = _semaphore_for_request(request)
 
@@ -172,6 +164,10 @@ def create_app(
         RequestSizeLimitMiddleware,
         max_body_bytes=configured.max_request_bytes,
     )
+    if configured.api_auth_token is not None:
+        application.add_middleware(
+            BearerMiddleware, token=configured.api_auth_token.get_secret_value()
+        )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(configured.cors_allowed_origins),
@@ -203,29 +199,6 @@ def _semaphore_for_request(request: Request) -> asyncio.Semaphore:
     if not isinstance(semaphore, asyncio.Semaphore):
         raise HTTPException(status_code=503, detail="Service unavailable")
     return semaphore
-
-
-def _authenticate(
-    authorization: str | None,
-    settings: LRESettings,
-) -> None:
-    configured_token = settings.api_auth_token
-    if configured_token is None:
-        return
-    scheme, separator, supplied_token = (authorization or "").partition(" ")
-    if (
-        not separator
-        or scheme.lower() != "bearer"
-        or not secrets.compare_digest(
-            supplied_token,
-            configured_token.get_secret_value(),
-        )
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
 
 
 app = create_app()

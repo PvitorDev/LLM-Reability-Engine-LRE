@@ -352,6 +352,18 @@ def test_api_model_policy(endpoint: str) -> None:
         assert provider.max_active_calls == 0
 
 
+def test_auth_precedes_validation_and_covers_docs() -> None:
+    settings = LRESettings(api_auth_token=SecretStr("server-token"))
+    with TestClient(create_app(settings, provider_factory=lambda _: {})) as client:
+        assert client.post("/generate", json={}).status_code == 401
+        for path in ["/docs", "/redoc", "/openapi.json"]:
+            assert client.get(path).status_code == 401
+            assert (
+                client.get(path, headers={"Authorization": "Bearer server-token"}).status_code
+                == 200
+            )
+
+
 def test_configured_model_can_be_omitted_or_selected() -> None:
     provider = APIProvider()
     with TestClient(

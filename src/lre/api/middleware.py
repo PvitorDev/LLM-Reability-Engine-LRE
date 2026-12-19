@@ -1,6 +1,9 @@
+import secrets
+
 from fastapi import HTTPException
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 
 
 class RequestSizeLimitMiddleware:
@@ -14,9 +17,7 @@ class RequestSizeLimitMiddleware:
             return
 
         content_lengths = [
-            value
-            for name, value in scope["headers"]
-            if name.lower() == b"content-length"
+            value for name, value in scope["headers"] if name.lower() == b"content-length"
         ]
         if len(content_lengths) > 1:
             await self._reject(scope, receive, send, 400, "Invalid Content-Length")
@@ -60,3 +61,26 @@ class RequestSizeLimitMiddleware:
             content={"detail": detail},
         )
         await response(scope, receive, send)
+
+
+class BearerMiddleware:
+    def __init__(self, app: ASGIApp, *, token: str) -> None:
+        self.app = app
+        self.expected = token.encode("utf-8")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            headers = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+            scheme, _, value = (headers[0] if len(headers) == 1 else b"").partition(b" ")
+            if (
+                scheme.lower() != b"bearer"
+                or not value
+                or not secrets.compare_digest(value, self.expected)
+            ):
+                await JSONResponse(
+                    {"detail": "Authentication required"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
