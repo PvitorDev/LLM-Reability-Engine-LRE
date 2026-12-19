@@ -6,7 +6,7 @@ import math
 import time
 from bisect import bisect_left
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from threading import RLock
 from typing import Literal
@@ -23,6 +23,9 @@ from lre.core.exceptions import (
     MemoryIntegrityError,
 )
 from lre.core.models import Message, MessageRole
+from lre.observability import Tracer
+from lre.observability.operations import Operations
+from lre.sessions import SessionPolicy, Sessions
 
 TokenCounter = Callable[[tuple[Message, ...]], int]
 logger = logging.getLogger(__name__)
@@ -87,6 +90,9 @@ class ContextManager:
         additive_tokens: bool = False,
         retention_policy: RetentionPolicy | None = None,
         store: ContextStore | None = None,
+        session_policy: SessionPolicy | None = None,
+        clock: Callable[[], float] = time.time,
+        tracer: Tracer | None = None,
     ) -> None:
         self._token_counter = token_counter
         self._additive_tokens = additive_tokens
@@ -94,8 +100,22 @@ class ContextManager:
         self._critical_manifests: dict[tuple[str, str], dict[str, str]] = {}
         self._retention_policy = retention_policy or RetentionPolicy()
         self._store = store
+        self._operations = Operations(tracer)
+        self._instrumented = tracer is not None
+        self._lifecycle: Sessions | None = None
+        if session_policy is not None:
+            if store is not None and not isinstance(store, SQLiteContextStore):
+                raise ValueError("Session policies require memory or SQLite storage")
+            self._lifecycle = Sessions(session_policy, store, clock, self._operations)
         self._lock = RLock()
         self._revisions: dict[tuple[str, str], str] = {}
+
+        self._report_sessions()
+
+    def _report_sessions(self) -> None:
+        if self._instrumented:
+            with suppress(Exception):
+                self._operations.emit("sessions.active", self.session_count)
 
     @property
     def uses_persistent_store(self) -> bool:
@@ -110,16 +130,82 @@ class ContextManager:
             else:
                 yield
 
+    @property
+    def session_count(self) -> int:
+        with self._lock:
+            if isinstance(self._store, SQLiteContextStore):
+                return self._store.count_sessions()
+            return len(self._sessions)
+
+    def start_cleanup(self) -> None:
+        if self._lifecycle is not None:
+            self._lifecycle.start(self.cleanup_sessions)
+
+    async def aclose(self) -> None:
+        if self._lifecycle is not None:
+            await self._lifecycle.close()
+
+    @property
+    def tracks_idle_sessions(self) -> bool:
+        return (
+            self._lifecycle is not None and self._lifecycle.policy.idle_timeout_seconds is not None
+        )
+
+    def _protect(self, key: tuple[str, str], lease: str, timeout: float) -> None:
+        if self._lifecycle is not None:
+            with self._transaction():
+                self._require_session(*key)
+                self._lifecycle.acquire(key, lease, timeout)
+
+    def _release(self, key: tuple[str, str], lease: str) -> None:
+        if self._lifecycle is not None:
+            with self._transaction():
+                self._lifecycle.release(key, lease)
+
+    def _forget(self, key: tuple[str, str]) -> None:
+        self._revisions.pop(key, None)
+        self._sessions.pop(key, None)
+        self._critical_manifests.pop(key, None)
+        if self._lifecycle is not None:
+            self._lifecycle.activity.pop(key, None)
+            self._lifecycle.leases.pop(key, None)
+
+    def _expire_idle(self) -> int:
+        if self._lifecycle is None:
+            return 0
+        keys = self._lifecycle.expired()
+        for key in keys:
+            self._forget(key)
+        if keys:
+            self._operations.emit("sessions.expired", len(keys))
+        return len(keys)
+
+    def cleanup_sessions(self) -> int:
+        with self._transaction():
+            count = self._expire_idle()
+            if isinstance(self._store, SQLiteContextStore):
+                self._sessions.clear()
+                self._critical_manifests.clear()
+                self._revisions.clear()
+        self._report_sessions()
+        return count
+
     def create_session(self, tenant_id: str, session_id: str) -> None:
         with self._transaction():
             key = self._session_key(tenant_id, session_id)
+            self._expire_idle()
             if self._load_persisted_session(key):
                 raise ContextSessionAlreadyExistsError(
                     f"Session '{session_id}' already exists for tenant '{tenant_id}'"
                 )
+            if self._lifecycle is not None:
+                self._lifecycle.admit(tenant_id)
             self._persist(key, [], {})
+            if self._lifecycle is not None:
+                self._lifecycle.touch(key, creating=True)
             self._sessions[key] = []
             self._critical_manifests[key] = {}
+        self._report_sessions()
 
     def delete_session(self, tenant_id: str, session_id: str) -> None:
         with self._transaction():
@@ -127,9 +213,9 @@ class ContextManager:
             self._require_session(tenant_id, session_id)
             if self._store is not None:
                 self._store.delete_session(*key)
-            del self._revisions[key]
-            del self._sessions[key]
-            del self._critical_manifests[key]
+            self._forget(key)
+        self._operations.emit("sessions.discarded")
+        self._report_sessions()
 
     def append(
         self,
@@ -380,7 +466,8 @@ class ContextManager:
     def _require_session(self, tenant_id: str, session_id: str) -> list[_StoredMessage]:
         key = self._session_key(tenant_id, session_id)
         if self._load_persisted_session(key):
-            return self._sessions[key]
+            if self._lifecycle is None or self._lifecycle.touch(key):
+                return self._sessions[key]
         raise ContextSessionNotFoundError(
             f"Session '{session_id}' does not exist for tenant '{tenant_id}'"
         )
