@@ -385,9 +385,12 @@ the manager; that database contains conversation data.
 
 Current request messages take priority over stored noncritical history. If they
 cannot fit together with critical messages, generation fails before the provider
-call. SQLite serializes each session mutation with BEGIN IMMEDIATE. Calls to the
-provider occur outside the database transaction. Separate workers may still
-interleave whole turns. Serialize turns per session in the host if order matters.
+call. The engine prepares a temporary window and saves the turn in a single
+write after generation succeeds. Provider failures leave the previous history
+intact. SQLite uses BEGIN IMMEDIATE for writes and releases the database during
+generation. A concurrent update invalidates the pending turn and raises
+`ContextPersistenceError`. Reload the session before deciding whether to retry.
+The provider may already have charged for the completed generation.
 
 Persistent context contains conversation data. Choose its storage location and
 access controls accordingly. The context manager logs discard decisions and
