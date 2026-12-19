@@ -6,12 +6,12 @@ SDK and an optional Standalone HTTP API around the same asynchronous execution
 engine.
 
 The project is at version `0.1.0` and is under active development. It requires
-Python 3.13 or newer; Python 3.12 and earlier are not supported.
+Python 3.12 or newer. CI covers 3.12, 3.13 and 3.14.
 
 ## What it provides
 
 - **Provider adapters:** asynchronous generation and streaming for OpenAI-compatible
-  APIs and Ollama, behind a shared adapter interface.
+  APIs, Ollama, Anthropic and Gemini, behind a shared adapter interface.
 - **Routing and fallback:** deterministic selection using operator-supplied model
   profiles, capabilities, complexity, configured prices and expected latency.
   Fallback is limited to eligible provider availability, timeout and rate-limit
@@ -172,8 +172,8 @@ a timeout/rate-limit error when only one candidate is attempted, or raise
 ## Standalone API
 
 After installing the `server` extra, set the allowed model for each provider
-you intend to use (`LRE_OLLAMA_MODEL` or `LRE_OPENAI_MODEL`). For OpenAI also
-set the API key. Start the local server with the following command.
+you intend to use. Set the corresponding API key for OpenAI, Anthropic or
+Gemini. Start the local server with the following command.
 
 ```powershell
 lre-server
@@ -236,6 +236,10 @@ real credentials out of source control.
 | `LRE_OPENAI_API_KEY` | unset | OpenAI API credential |
 | `LRE_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
 | `LRE_OPENAI_MODEL` | unset | Allowed model for standalone OpenAI requests |
+| `LRE_ANTHROPIC_API_KEY` | unset | Anthropic API credential |
+| `LRE_ANTHROPIC_MODEL` | unset | Allowed Anthropic model |
+| `LRE_GEMINI_API_KEY` | unset | Gemini API credential |
+| `LRE_GEMINI_MODEL` | unset | Allowed Gemini model ID |
 | `LRE_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL |
 | `LRE_OLLAMA_MODEL` | unset | Allowed model for standalone Ollama requests |
 | `LRE_PROVIDER_TIMEOUT_SECONDS` | `30` | Provider request timeout |
@@ -506,7 +510,7 @@ src/lre/
   evaluation/      Deterministic and optional semantic evaluation
   guardrails/      Execution policies and limits
   observability/   Tracing protocol and optional OpenTelemetry adapter
-  providers/       Provider interfaces and OpenAI/Ollama adapters
+  providers/       Provider interfaces and HTTP adapters
   routing/         Model profiles and deterministic routing
   context.py       Session context and integrity-aware compaction
   context_storage.py
