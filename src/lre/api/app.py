@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
-from lre.api.middleware import BearerMiddleware, RequestSizeLimitMiddleware
+from lre.api.middleware import AdmissionMiddleware, BearerMiddleware, RequestSizeLimitMiddleware
 from lre.api.schemas import ApiGenerateRequest
 from lre.config.settings import LRESettings, get_settings
 from lre.core.engine import ReliabilityEngine
@@ -26,9 +26,7 @@ logger = logging.getLogger(__name__)
 def create_app(
     settings: LRESettings | None = None,
     *,
-    provider_factory: (
-        Callable[[LRESettings], dict[str, ProviderAdapter]] | None
-    ) = None,
+    provider_factory: (Callable[[LRESettings], dict[str, ProviderAdapter]] | None) = None,
 ) -> FastAPI:
     configured = settings or get_settings()
     providers_for_settings = provider_factory or create_providers
@@ -102,9 +100,7 @@ def create_app(
     ) -> GenerateResponse:
         settings_for_generation = _settings_for_request(request)
         engine = _engine_for_request(request)
-        semaphore = _semaphore_for_request(request)
-        async with semaphore:
-            return await engine.generate(body.resolve(settings_for_generation))
+        return await engine.generate(body.resolve(settings_for_generation))
 
     @application.post(
         "/generate/stream",
@@ -126,33 +122,25 @@ def create_app(
     ) -> StreamingResponse:
         settings_for_streaming = _settings_for_request(request)
         engine = _engine_for_request(request)
-        semaphore = _semaphore_for_request(request)
 
         resolved = body.resolve(settings_for_streaming)
 
         async def events() -> AsyncIterator[str]:
-            async with semaphore:
-                try:
-                    async for event in engine.generate_stream(resolved):
-                        yield (
-                            f"event: {event.event_type}\n"
-                            f"data: {event.model_dump_json(exclude_none=True)}\n\n"
-                        )
-                except LREError as exc:
-                    logger.warning(
-                        "api.stream_failed error_type=%s",
-                        type(exc).__name__,
-                    )
+            try:
+                async for event in engine.generate_stream(resolved):
                     yield (
-                        "event: error\n"
-                        f'data: {json.dumps({"detail": "Generation failed"})}\n\n'
+                        f"event: {event.event_type}\n"
+                        f"data: {event.model_dump_json(exclude_none=True)}\n\n"
                     )
-                except Exception as exc:
-                    logger.error("api.stream_failed error_type=%s", type(exc).__name__)
-                    yield (
-                        "event: error\n"
-                        f'data: {json.dumps({"detail": "Generation failed"})}\n\n'
-                    )
+            except LREError as exc:
+                logger.warning(
+                    "api.stream_failed error_type=%s",
+                    type(exc).__name__,
+                )
+                yield (f"event: error\ndata: {json.dumps({'detail': 'Generation failed'})}\n\n")
+            except Exception as exc:
+                logger.error("api.stream_failed error_type=%s", type(exc).__name__)
+                yield (f"event: error\ndata: {json.dumps({'detail': 'Generation failed'})}\n\n")
 
         return StreamingResponse(
             events(),
@@ -160,6 +148,7 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    application.add_middleware(AdmissionMiddleware, settings=configured)
     application.add_middleware(
         RequestSizeLimitMiddleware,
         max_body_bytes=configured.max_request_bytes,
@@ -192,13 +181,6 @@ def _engine_for_request(request: Request) -> ReliabilityEngine:
     if not isinstance(engine, ReliabilityEngine):
         raise HTTPException(status_code=503, detail="Service unavailable")
     return engine
-
-
-def _semaphore_for_request(request: Request) -> asyncio.Semaphore:
-    semaphore = getattr(request.app.state, "lre_request_semaphore", None)
-    if not isinstance(semaphore, asyncio.Semaphore):
-        raise HTTPException(status_code=503, detail="Service unavailable")
-    return semaphore
 
 
 app = create_app()

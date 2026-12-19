@@ -364,6 +364,42 @@ def test_auth_precedes_validation_and_covers_docs() -> None:
             )
 
 
+@pytest.mark.parametrize("endpoint", ["/generate", "/generate/stream"])
+def test_queue_timeout_before_response(endpoint: str) -> None:
+    settings = LRESettings(max_concurrent_requests=1, queue_timeout_seconds=0.02)
+    app = create_app(settings, provider_factory=lambda _: {"test": APIProvider()})
+    with TestClient(app) as client:
+        assert client.portal
+        semaphore = app.state.lre_request_semaphore
+        client.portal.call(semaphore.acquire)
+        client.portal.call(asyncio.get_running_loop).call_soon_threadsafe(
+            lambda: asyncio.get_running_loop().call_later(0.15, semaphore.release)
+        )
+        response = client.post(
+            endpoint, json={"provider": "test", "messages": [{"role": "user", "content": "x"}]}
+        )
+        assert response.status_code == 503
+
+
+def test_generation_deadline_when_mounted() -> None:
+    from fastapi import FastAPI
+
+    provider = APIProvider()
+    provider.delay_seconds = 0.15
+    api = create_app(
+        LRESettings(request_timeout_seconds=0.02), provider_factory=lambda _: {"test": provider}
+    )
+    parent = FastAPI()
+    parent.mount("/lre", api)
+    with TestClient(api), TestClient(parent) as client:
+        response = client.post(
+            "/lre/generate",
+            json={"provider": "test", "messages": [{"role": "user", "content": "x"}]},
+        )
+        assert response.status_code == 504
+        assert provider.active_calls == 0
+
+
 def test_configured_model_can_be_omitted_or_selected() -> None:
     provider = APIProvider()
     with TestClient(
@@ -375,3 +411,18 @@ def test_configured_model_can_be_omitted_or_selected() -> None:
         assert client.post("/generate", json=body).json()["model"] == "configured"
         assert client.post("/generate", json={**body, "model": "configured"}).status_code == 200
         assert client.post("/generate", json={**body, "model": "different"}).status_code == 422
+
+
+def test_full_queue_rejects_before_parsing() -> None:
+    app = create_app(
+        LRESettings(max_concurrent_requests=1, max_queued_requests=0),
+        provider_factory=lambda _: {"test": APIProvider()},
+    )
+    with TestClient(app) as client:
+        assert client.portal
+        semaphore = app.state.lre_request_semaphore
+        client.portal.call(semaphore.acquire)
+        try:
+            assert client.post("/generate", json={}).status_code == 503
+        finally:
+            client.portal.call(semaphore.release)

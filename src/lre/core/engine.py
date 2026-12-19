@@ -205,13 +205,20 @@ class ReliabilityEngine:
 
         key = (tenant_id, session_id)
         context_lock = self._context_locks.setdefault(key, asyncio.Lock())
-        async with context_lock:
-            return await self._generate(
-                request,
-                execution=execution,
-                context_key=key,
-                context_max_tokens=context_max_tokens,
-            )
+        active = execution or self._guardrails.begin()
+        timeout = asyncio.timeout(active.policy.timeout_seconds)
+        try:
+            async with timeout, context_lock:
+                return await self._generate(
+                    request,
+                    execution=active,
+                    context_key=key,
+                    context_max_tokens=context_max_tokens,
+                )
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            active.block("timeout", "Session execution timed out", error_type=ExecutionTimeoutError)
 
     async def _generate(
         self,

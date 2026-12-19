@@ -795,6 +795,29 @@ async def test_reserve_input_and_reconcile_usage() -> None:
     assert provider.calls == 1
 
 
+async def test_session_wait_counts_towards_timeout() -> None:
+    manager = ContextManager(len)
+    manager.create_session("t", "s")
+    engine = ReliabilityEngine(
+        {"test": FakeProvider("test")},
+        context_manager=manager,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(timeout_seconds=0.02)),
+    )
+    lock = asyncio.Lock()
+    engine._context_locks["t", "s"] = lock
+    await lock.acquire()
+    asyncio.get_running_loop().call_later(0.15, lock.release)
+    with pytest.raises(ExecutionTimeoutError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="x")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=10,
+        )
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_model_alias_requires_explicit_pricing_equivalence(stream: bool) -> None:
     from lre.core.exceptions import ProviderResponseError
