@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from decimal import Decimal
 from threading import RLock
 from typing import Any, NoReturn
 from uuid import uuid4
@@ -42,7 +43,9 @@ class GuardrailExecution:
         self._tool_calls = 0
         self._total_tokens = 0
         self._has_complete_token_usage = True
-        self._estimated_cost_usd = 0.0
+        self._estimated_cost_usd = Decimal(0)
+        self._reserved_tokens = 0
+        self._reserved_cost = Decimal(0)
         self._has_cost_estimate = False
         self._has_complete_cost_estimate = True
         self._request_fingerprints: set[str] = set()
@@ -59,7 +62,7 @@ class GuardrailExecution:
     def estimated_cost_usd(self) -> float | None:
         if not self._has_cost_estimate or not self._has_complete_cost_estimate:
             return None
-        return self._estimated_cost_usd
+        return float(self._estimated_cost_usd)
 
     def start_iteration(self, request: GenerateRequest) -> GenerateRequest:
         fingerprint = hashlib.sha256(request.model_dump_json().encode("utf-8")).hexdigest()
@@ -110,6 +113,39 @@ class GuardrailExecution:
                 )
             return request
 
+    def reserve_call(
+        self, request: GenerateRequest, profile: ModelProfile | None, inputs: int
+    ) -> tuple[GenerateRequest, tuple[int, Decimal]]:
+        """Keep uncertain attempts reserved until the execution ends."""
+        if type(inputs) is not int or inputs < 0:
+            raise GuardrailConfigurationError("Invalid input token count")
+        with self._lock:
+            self._ensure_active()
+            if not self._has_complete_token_usage:
+                self._block("usage_unavailable", "Incomplete usage")
+            available = self.policy.max_total_tokens - self._total_tokens - self._reserved_tokens
+            output = min(request.max_tokens or self.policy.max_output_tokens, available - inputs)
+            if output < 1:
+                self._block("max_total_tokens", "Insufficient tokens for input and output")
+            cost = Decimal(0)
+            limit = self.policy.max_cost_usd
+            if limit is not None:
+                if profile is None:
+                    raise GuardrailConfigurationError("Cost limits require a profile")
+                remaining = Decimal(str(limit)) - self._estimated_cost_usd - self._reserved_cost
+                input_rate = Decimal(str(profile.input_cost_per_million))
+                output_rate = Decimal(str(profile.output_cost_per_million))
+                balance = remaining * 1_000_000 - input_rate * inputs
+                if balance < output_rate:
+                    self._block("max_cost_usd", "Insufficient cost budget")
+                if output_rate and balance < output * output_rate:
+                    output = int(balance // output_rate)
+                cost = (inputs * input_rate + output * output_rate) / 1_000_000
+            self.before_provider_call()
+            self._reserved_tokens += inputs + output
+            self._reserved_cost += cost
+            return request.model_copy(update={"max_tokens": output}), (inputs + output, cost)
+
     def before_provider_call(self) -> None:
         with self._lock:
             self._ensure_active()
@@ -141,9 +177,16 @@ class GuardrailExecution:
     ) -> NoReturn:
         self._block(code, message, error_type=error_type)
 
-    def record_usage(self, usage: Usage, profile: ModelProfile | None) -> None:
+    def record_usage(
+        self,
+        usage: Usage,
+        profile: ModelProfile | None,
+        reservation: tuple[int, Decimal] = (0, Decimal(0)),
+    ) -> None:
         with self._lock:
             self._ensure_active()
+            self._reserved_tokens -= reservation[0]
+            self._reserved_cost -= reservation[1]
             known_tokens = tuple(
                 count for count in (usage.input_tokens, usage.output_tokens) if count is not None
             )
@@ -164,11 +207,13 @@ class GuardrailExecution:
                 if input_cost is None or output_cost is None:
                     self._has_complete_cost_estimate = False
                 if input_cost is not None:
-                    self._estimated_cost_usd += float(input_cost)
+                    self._estimated_cost_usd += input_cost
                 if output_cost is not None:
-                    self._estimated_cost_usd += float(output_cost)
+                    self._estimated_cost_usd += output_cost
                 limit = self.policy.max_cost_usd
-                if limit is not None and self._estimated_cost_usd > limit:
+                if limit is not None and not self._has_complete_cost_estimate:
+                    self._block("usage_unavailable", "Incomplete usage for cost limit")
+                if limit is not None and self._estimated_cost_usd > Decimal(str(limit)):
                     self._block("max_cost_usd", "Execution cost limit exceeded")
 
     def validate_tool_call(

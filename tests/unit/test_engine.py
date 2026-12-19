@@ -584,6 +584,7 @@ async def test_engine_enforces_cost_limit_using_routed_profile() -> None:
     engine = ReliabilityEngine(
         {"test": provider},
         router=router,
+        input_token_counter=lambda request: 10,
         guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=1)),
     )
 
@@ -595,7 +596,7 @@ async def test_engine_enforces_cost_limit_using_routed_profile() -> None:
         )
 
     assert error.value.code == "max_cost_usd"
-    assert provider.calls == 1
+    assert provider.calls == 0
 
 
 @pytest.mark.asyncio
@@ -756,6 +757,45 @@ async def test_wrong_identity_rejected_before_pricing(stream: bool) -> None:
 
 
 @pytest.mark.parametrize("stream", [False, True])
+async def test_budget_before_provider(stream: bool) -> None:
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine(
+        {"test": provider},
+        router=ModelRouter([_profile("test", "m", 1_000_000)]),
+        input_token_counter=lambda request: 3,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=2)),
+    )
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    with pytest.raises(GuardrailViolationError, match="cost"):
+        if stream:
+            async for _ in engine.generate_stream(request):
+                pytest.fail("Budget exceeded")
+        else:
+            await engine.generate(request)
+    assert provider.calls == 0
+
+
+async def test_reserve_input_and_reconcile_usage() -> None:
+    provider = FakeProvider("test", usage=Usage(input_tokens=3, output_tokens=1))
+    engine = ReliabilityEngine({"test": provider}, input_token_counter=lambda request: 3)
+    execution = ExecutionGuardrails(GuardrailPolicy(max_total_tokens=6)).begin()
+    await engine.generate(
+        GenerateRequest(provider="test", messages=[Message(role=MessageRole.USER, content="a")]),
+        execution=execution,
+    )
+    assert provider.last_request and provider.last_request.max_tokens == 3
+    assert execution.total_tokens == 4
+    with pytest.raises(GuardrailViolationError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="b")]
+            ),
+            execution=execution,
+        )
+    assert provider.calls == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
 async def test_model_alias_requires_explicit_pricing_equivalence(stream: bool) -> None:
     from lre.core.exceptions import ProviderResponseError
 
@@ -788,3 +828,35 @@ async def test_model_alias_requires_explicit_pricing_equivalence(stream: bool) -
     await run(
         ModelProfile(**profile.model_dump(exclude={"response_aliases"}), response_aliases={"v1"})
     )
+
+
+async def test_cost_reservation_caps_output_and_rejects_missing_usage() -> None:
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine(
+        {"test": provider},
+        router=ModelRouter([_profile("test", "m", 1_000_000)]),
+        input_token_counter=lambda request: 2,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=5)),
+    )
+    with pytest.raises(GuardrailViolationError) as exc:
+        await engine.generate(
+            GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+        )
+    assert exc.value.code == "usage_unavailable"
+    assert provider.last_request and provider.last_request.max_tokens == 3
+
+
+async def test_cost_reconciliation_still_blocks_overreported_usage() -> None:
+    provider = FakeProvider("test", usage=Usage(input_tokens=5, output_tokens=1))
+    engine = ReliabilityEngine(
+        {"test": provider},
+        router=ModelRouter([_profile("test", "m", 1_000_000)]),
+        input_token_counter=lambda request: 1,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=5)),
+    )
+    with pytest.raises(GuardrailViolationError) as exc:
+        await engine.generate(
+            GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+        )
+    assert exc.value.code == "max_cost_usd"
+    assert provider.calls == 1
