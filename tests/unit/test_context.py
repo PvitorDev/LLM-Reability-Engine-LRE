@@ -475,3 +475,13 @@ def test_unknown_sessions_and_invalid_token_counts_are_reported() -> None:
     )
     with pytest.raises(ValueError, match="non-negative integer"):
         invalid_manager.compact("tenant", "session", max_tokens=8)
+
+
+def test_current_turn_outweighs_old_high_priority_history() -> None:
+    manager = ContextManager(_count_characters, retention_policy=RetentionPolicy(max_messages=2))
+    manager.create_session("t", "s")
+    manager.append("t", "s", _message(MessageRole.USER, "old"), priority=100)
+    turn = (_message(MessageRole.USER, "a"), _message(MessageRole.USER, "b"))
+    window = manager.append_and_compact("t", "s", turn, max_tokens=2)
+    assert window.messages == turn
+    assert manager.get_messages("t", "s") == turn

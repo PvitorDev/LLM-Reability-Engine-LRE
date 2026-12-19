@@ -720,3 +720,21 @@ async def test_engine_can_use_explicitly_persistent_session_context(tmp_path: Pa
         message.content
         for message in restarted_manager.get_messages("tenant", "chat")
     ] == ["persist me", "Generated"]
+
+
+async def test_current_turn_must_fit_before_generation() -> None:
+    manager = ContextManager(lambda ms: sum(len(m.content) for m in ms))
+    manager.create_session("t", "s")
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine({"test": provider}, context_manager=manager)
+    with pytest.raises(ContextBudgetExceededError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="abc")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=2,
+        )
+    assert provider.calls == 0
+    assert not manager.get_messages("t", "s")

@@ -172,14 +172,17 @@ class ContextManager:
                     )
                 )
 
+            required = frozenset(r.message_id for r in candidate_records[len(records) :])
             retained_records, retention_discards = self._apply_retention(
                 candidate_records,
                 candidate_manifest,
+                required,
             )
             selected_records, selected_tokens = self._select_records(
                 retained_records,
                 candidate_manifest,
                 max_tokens,
+                required,
             )
             self._verify_records(records, original_manifest)
             selected_ids = {record.message_id for record in selected_records}
@@ -298,9 +301,7 @@ class ContextManager:
                 session_id=session_id,
                 messages=tuple(self._decode(record) for record in selected_records),
                 token_count=selected_tokens,
-                omitted_message_ids=tuple(
-                    record.message_id for record, _ in omitted_records
-                ),
+                omitted_message_ids=tuple(record.message_id for record, _ in omitted_records),
                 integrity_verified=True,
             )
             self._persist(key, selected_records, original_manifest)
@@ -341,11 +342,7 @@ class ContextManager:
     def _count_tokens(self, records: list[_StoredMessage]) -> int:
         messages = tuple(self._decode(record) for record in records)
         token_count = self._token_counter(messages)
-        if (
-            isinstance(token_count, bool)
-            or not isinstance(token_count, int)
-            or token_count < 0
-        ):
+        if isinstance(token_count, bool) or not isinstance(token_count, int) or token_count < 0:
             raise ValueError("token_counter must return a non-negative integer")
         return token_count
 
@@ -356,9 +353,7 @@ class ContextManager:
         priority: int,
         created_at: float,
     ) -> str:
-        payload = (
-            f"{message_id}\0{priority}\0{created_at.hex()}\0{serialized_message}"
-        ).encode()
+        payload = (f"{message_id}\0{priority}\0{created_at.hex()}\0{serialized_message}").encode()
         return hashlib.sha256(payload).hexdigest()
 
     def _manifest_for(self, key: tuple[str, str]) -> dict[str, str]:
@@ -413,15 +408,14 @@ class ContextManager:
         self,
         records: list[_StoredMessage],
         manifest: dict[str, str],
+        required: frozenset[str] = frozenset(),
     ) -> tuple[list[_StoredMessage], list[tuple[_StoredMessage, str]]]:
-        expired_records = self._expired_records(records)
-        expired_ids = {record.message_id for record in expired_records}
-        active_records = [
-            record for record in records if record.message_id not in expired_ids
+        expired_records = [
+            r for r in self._expired_records(records) if r.message_id not in required
         ]
-        discard_reasons = {
-            record.message_id: "retention_ttl" for record in expired_records
-        }
+        expired_ids = {record.message_id for record in expired_records}
+        active_records = [record for record in records if record.message_id not in expired_ids]
+        discard_reasons = {record.message_id: "retention_ttl" for record in expired_records}
         max_messages = self._retention_policy.max_messages
         if max_messages is None or len(active_records) <= max_messages:
             return active_records, [
@@ -431,12 +425,14 @@ class ContextManager:
             ]
 
         critical_ids = {
-            record.message_id for record in active_records if record.critical
+            record.message_id
+            for record in active_records
+            if record.critical or record.message_id in required
         }
         noncritical_records = [
             (index, record)
             for index, record in enumerate(active_records)
-            if not record.critical
+            if record.message_id not in critical_ids
         ]
         available_slots = max(0, max_messages - len(critical_ids))
         ranked_records = sorted(
@@ -446,9 +442,7 @@ class ContextManager:
         retained_ids = critical_ids | {
             record.message_id for _, record in ranked_records[:available_slots]
         }
-        retained = [
-            record for record in active_records if record.message_id in retained_ids
-        ]
+        retained = [record for record in active_records if record.message_id in retained_ids]
         for record in active_records:
             if record.message_id not in retained_ids:
                 discard_reasons[record.message_id] = "retention_limit"
@@ -465,26 +459,26 @@ class ContextManager:
         if max_age_seconds is None:
             return []
         cutoff = time.time() - max_age_seconds
-        return [
-            record
-            for record in records
-            if not record.critical and record.created_at < cutoff
-        ]
+        return [record for record in records if not record.critical and record.created_at < cutoff]
 
     def _select_records(
         self,
         records: list[_StoredMessage],
         manifest: dict[str, str],
         max_tokens: int,
+        required: frozenset[str] = frozenset(),
     ) -> tuple[list[_StoredMessage], int]:
         self._verify_records(records, manifest)
-        critical_records = [record for record in records if record.critical]
+        critical_records = [
+            record for record in records if record.critical or record.message_id in required
+        ]
         selected_ids = {record.message_id for record in critical_records}
         selected_tokens = self._count_tokens(critical_records)
         self._verify_records(records, manifest)
         if selected_tokens > max_tokens:
+            label = "Current and critical messages" if required else "Critical messages"
             raise ContextBudgetExceededError(
-                f"Critical messages require {selected_tokens} tokens, "
+                f"{label} require {selected_tokens} tokens, "
                 f"exceeding the {max_tokens}-token budget"
             )
 
@@ -493,7 +487,7 @@ class ContextManager:
             key=lambda item: (-item[1].priority, -item[0]),
         )
         for _, record in ranked_records:
-            if record.critical:
+            if record.message_id in selected_ids:
                 continue
             candidate_ids = selected_ids | {record.message_id}
             candidate_records = [
@@ -504,9 +498,7 @@ class ContextManager:
                 selected_ids.add(record.message_id)
                 selected_tokens = candidate_tokens
 
-        selected_records = [
-            record for record in records if record.message_id in selected_ids
-        ]
+        selected_records = [record for record in records if record.message_id in selected_ids]
         self._verify_records(selected_records, manifest)
         return selected_records, selected_tokens
 
@@ -628,9 +620,7 @@ class ContextManager:
                     f"Memory item '{record.message_id}' is malformed"
                 ) from exc
 
-        critical_records = {
-            record.message_id: record for record in records if record.critical
-        }
+        critical_records = {record.message_id: record for record in records if record.critical}
         if critical_records.keys() != manifest.keys():
             raise MemoryIntegrityError("Critical memory items are missing or inconsistent")
 

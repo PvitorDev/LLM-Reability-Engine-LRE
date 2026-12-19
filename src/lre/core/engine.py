@@ -279,7 +279,7 @@ class ReliabilityEngine:
                 tuple(request.messages),
                 max_tokens=max_tokens,
             )
-        return request.model_copy(update={"messages": list(window.messages)})
+        return GenerateRequest.model_validate({**request.model_dump(), "messages": window.messages})
 
     async def _append_response(
         self,
