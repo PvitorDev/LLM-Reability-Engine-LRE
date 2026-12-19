@@ -2,6 +2,8 @@ services:
   lre:
     build:
       context: .
+      args:
+        LRE_OTEL_ENABLED: "${LRE_OTEL_ENABLED:-false}"
     environment:
       LRE_HOST: 0.0.0.0
       LRE_PORT: "8000"
@@ -20,6 +22,8 @@ services:
       LRE_REQUEST_TIMEOUT_SECONDS: "${LRE_REQUEST_TIMEOUT_SECONDS:-30}"
       LRE_CORS_ALLOWED_ORIGINS: "${LRE_CORS_ALLOWED_ORIGINS:-[]}"
       LRE_LOG_LEVEL: "${LRE_LOG_LEVEL:-INFO}"
+      LRE_CIRCUIT_BREAKER: "${LRE_CIRCUIT_BREAKER:-null}"
+      LRE_OTEL_ENABLED: "${LRE_OTEL_ENABLED:-false}"
       LRE_ENVIRONMENT: "${LRE_ENVIRONMENT:-development}"
     ports:
       - "127.0.0.1:${LRE_PUBLISHED_PORT:-8000}:8000"

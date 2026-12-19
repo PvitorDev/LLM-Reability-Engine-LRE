@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import weakref
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import aclosing
 from decimal import Decimal
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
+from uuid import uuid4
 
+from lre.core.circuit import CircuitBreakerPolicy, CircuitBreakers
 from lre.core.exceptions import (
     ExecutionTimeoutError,
     GuardrailConfigurationError,
@@ -26,12 +29,14 @@ from lre.core.models import (
     GenerateStreamEvent,
     RoutingAttempt,
     RoutingDecision,
+    RoutingStrategy,
 )
 from lre.guardrails import ExecutionGuardrails, GuardrailExecution
-from lre.observability import NullTracer, Tracer
+from lre.observability import Tracer
+from lre.observability.operations import Operations
 from lre.providers.base import ProviderAdapter
 from lre.routing.models import ModelProfile
-from lre.routing.router import ModelRouter
+from lre.routing.router import ModelRouter, RoutePlan
 
 if TYPE_CHECKING:
     from lre.context import ContextManager, _PendingTurn
@@ -52,6 +57,8 @@ class ReliabilityEngine:
         context_manager: ContextManager | None = None,
         input_token_counter: Callable[[GenerateRequest], int] | None = None,
         tracer: Tracer | None = None,
+        circuit_breaker: CircuitBreakerPolicy | None = None,
+        clock: Callable[[], float] = time.monotonic,
         include_content_in_traces: bool = False,
     ) -> None:
         if max_fallbacks < 0:
@@ -62,17 +69,44 @@ class ReliabilityEngine:
         self._max_fallbacks = max_fallbacks
         self._guardrails = guardrails or ExecutionGuardrails()
         self._context_manager = context_manager
-        self._tracer = tracer if tracer is not None else NullTracer()
+        self._operations = Operations(tracer)
+        self._circuits = CircuitBreakers(circuit_breaker, clock, self._operations)
         self._include_content_in_traces = include_content_in_traces
         self._context_locks: weakref.WeakValueDictionary[
             tuple[str, str],
             asyncio.Lock,
         ] = weakref.WeakValueDictionary()
 
+    def _plan(
+        self, router: ModelRouter, request: GenerateRequest, execution: GuardrailExecution
+    ) -> RoutePlan:
+        if request.routing_strategy is not RoutingStrategy.ESTIMATED_COST:
+            return router.plan(request, available_providers=self._providers)
+        tokens, cost = execution.remaining_budget()
+        if cost is not None and self._input_token_counter is None:
+            raise GuardrailConfigurationError("Cost limits require input_token_counter")
+        return router.plan(
+            request,
+            available_providers=[
+                key
+                for key, provider in self._providers.items()
+                if self._circuits.available(provider.name)
+            ],
+            input_token_counter=self._input_token_counter,
+            remaining_tokens=tokens,
+            remaining_cost=cost,
+        )
+
     def _reserve(
-        self, execution: GuardrailExecution, request: GenerateRequest, profile: ModelProfile | None
+        self,
+        execution: GuardrailExecution,
+        request: GenerateRequest,
+        profile: ModelProfile | None,
+        plan: RoutePlan | None = None,
     ) -> tuple[GenerateRequest, tuple[int, Decimal]]:
-        if self._input_token_counter is None:
+        if plan is not None and profile is not None and profile in plan.estimates:
+            inputs = plan.estimates[profile][0]
+        elif self._input_token_counter is None:
             if execution.policy.max_cost_usd is not None:
                 raise GuardrailConfigurationError("Cost limits require input_token_counter")
             inputs = sum(len(m.content.encode("utf-8")) + 3 for m in request.messages)
@@ -86,7 +120,10 @@ class ReliabilityEngine:
         *,
         execution: GuardrailExecution | None = None,
     ) -> AsyncGenerator[GenerateStreamEvent]:
-        with self._tracer.start_span("lre.generate_stream") as span:
+        with (
+            self._operations.request("generate_stream"),
+            self._operations.start_span("lre.generate_stream") as span,
+        ):
             span.set_attribute("lre.operation", "generate_stream")
             active_execution = execution or self._guardrails.begin()
             task = asyncio.current_task()
@@ -114,31 +151,35 @@ class ReliabilityEngine:
                                 raise ProviderUnavailableError(
                                     f"Provider '{provider_name}' is not configured"
                                 )
-                            active_execution.require_cost_tracking(None)
-                            guarded_request, reservation = self._reserve(
-                                active_execution, guarded_request, None
-                            )
-                            completed = False
-                            events = self._call_provider_stream(
-                                provider,
-                                guarded_request,
-                            )
-                            async with aclosing(events):
-                                async for event in events:
-                                    if event.event_type == "completed":
-                                        if event.usage is None:
-                                            raise ProviderResponseError(
-                                                "Provider stream completed without usage metadata"
-                                            )
-                                        active_execution.record_usage(
-                                            event.usage, None, reservation
-                                        )
-                                        completed = True
-                                    yield event
-                            if not completed:
-                                raise ProviderResponseError(
-                                    "Provider stream ended without a completion event"
+                            with self._circuits.attempt(provider.name):
+                                active_execution.require_cost_tracking(None)
+                                guarded_request, reservation = self._reserve(
+                                    active_execution, guarded_request, None
                                 )
+                                completed = False
+                                events = self._call_provider_stream(
+                                    provider,
+                                    guarded_request,
+                                )
+                                async with aclosing(events):
+                                    async for event in events:
+                                        if event.event_type == "completed":
+                                            if event.usage is None:
+                                                raise ProviderResponseError(
+                                                    "Provider stream completed without usage"
+                                                )
+                                            self._operations.usage(event.usage, None)
+                                            active_execution.record_usage(
+                                                event.usage, None, reservation
+                                            )
+                                            completed = True
+                                            break
+                                        yield event
+                                if not completed:
+                                    raise ProviderResponseError(
+                                        "Provider stream ended without a completion event"
+                                    )
+                            yield event
                 except TimeoutError:
                     if not timeout.expired():
                         raise
@@ -166,7 +207,10 @@ class ReliabilityEngine:
         session_id: str | None = None,
         context_max_tokens: int | None = None,
     ) -> GenerateResponse:
-        with self._tracer.start_span("lre.generate") as span:
+        with (
+            self._operations.request("generate"),
+            self._operations.start_span("lre.generate") as span,
+        ):
             span.set_attribute("lre.operation", "generate")
             try:
                 return await self._generate_with_context(
@@ -207,12 +251,23 @@ class ReliabilityEngine:
         timeout = asyncio.timeout(active.policy.timeout_seconds)
         try:
             async with timeout, context_lock:
-                return await self._generate(
-                    request,
-                    execution=active,
-                    context_key=key,
-                    context_max_tokens=context_max_tokens,
-                )
+                manager = self._context_manager
+                manager.start_cleanup()
+                lease = uuid4().hex if manager.tracks_idle_sessions else None
+                try:
+                    if lease is not None:
+                        await self._run_in_thread(
+                            manager._protect, key, lease, active.policy.timeout_seconds
+                        )
+                    return await self._generate(
+                        request,
+                        execution=active,
+                        context_key=key,
+                        context_max_tokens=context_max_tokens,
+                    )
+                finally:
+                    if lease is not None:
+                        await self._run_in_thread(manager._release, key, lease)
         except TimeoutError:
             if not timeout.expired():
                 raise
@@ -261,11 +316,13 @@ class ReliabilityEngine:
                                 f"Provider '{provider_name}' is not configured"
                             )
 
-                        active_execution.require_cost_tracking(None)
-                        guarded_request, reservation = self._reserve(
-                            active_execution, guarded_request, None
-                        )
-                        response = await self._call_provider(provider, guarded_request)
+                        with self._circuits.attempt(provider.name):
+                            active_execution.require_cost_tracking(None)
+                            guarded_request, reservation = self._reserve(
+                                active_execution, guarded_request, None
+                            )
+                            response = await self._call_provider(provider, guarded_request)
+                        self._operations.usage(response.usage, None)
                         active_execution.record_usage(response.usage, None, reservation)
 
                     if turn is not None and self._context_manager is not None:
@@ -334,12 +391,13 @@ class ReliabilityEngine:
     ) -> GenerateResponse:
         if self._router is None:
             raise ModelRoutingError("Model router is not configured")
-        with self._tracer.start_span(
+        with self._operations.start_span(
             "lre.routing.plan",
             {"routing.strategy": request.routing_strategy.value},
         ):
-            plan = self._router.plan(request, available_providers=self._providers)
-        candidates = plan.candidates[: self._max_fallbacks + 1]
+            plan = self._plan(self._router, request, execution)
+        candidates = plan.candidates
+        remaining_fallbacks = self._max_fallbacks
         attempts: list[RoutingAttempt] = []
         last_error: ProviderError | None = None
 
@@ -348,22 +406,32 @@ class ReliabilityEngine:
             plan.strategy.value,
             candidates[0].provider,
             candidates[0].model,
-            plan.reason,
+            plan.reason_for(candidates[0]),
         )
 
         for profile in candidates:
+            if attempts and remaining_fallbacks == 0:
+                break
             provider = self._providers[profile.provider]
             routed_request = request.model_copy(
                 update={"provider": profile.provider, "model": profile.model}
             )
             try:
-                execution.require_cost_tracking(profile)
-                routed_request, reservation = self._reserve(execution, routed_request, profile)
-                response = await self._call_provider(
-                    provider,
-                    routed_request,
-                    model_name=profile.model,
-                )
+                with self._circuits.attempt(provider.name):
+                    execution.require_cost_tracking(profile)
+                    routed_request, reservation = self._reserve(
+                        execution, routed_request, profile, plan
+                    )
+                    if attempts:
+                        remaining_fallbacks -= 1
+                        self._operations.emit("fallback.count")
+                    response = await self._call_provider(
+                        provider,
+                        routed_request,
+                        model_name=profile.model,
+                    )
+                    if not profile.matches_response(response.provider, response.model):
+                        raise ProviderResponseError("Response identity differs from routed profile")
             except (
                 ProviderUnavailableError,
                 ProviderTimeoutError,
@@ -386,8 +454,7 @@ class ReliabilityEngine:
                 )
                 continue
 
-            if not profile.matches_response(response.provider, response.model):
-                raise ProviderResponseError("Response identity differs from routed profile")
+            self._operations.usage(response.usage, profile)
             execution.record_usage(response.usage, profile, reservation)
             attempts.append(
                 RoutingAttempt(
@@ -400,7 +467,7 @@ class ReliabilityEngine:
                 strategy=plan.strategy,
                 selected_provider=profile.provider,
                 selected_model=profile.model,
-                reason=plan.reason,
+                reason=plan.reason_for(profile),
                 attempts=attempts,
             )
             return response.model_copy(update={"routing_decision": decision})
@@ -420,61 +487,75 @@ class ReliabilityEngine:
     ) -> AsyncGenerator[GenerateStreamEvent]:
         if self._router is None:
             raise ModelRoutingError("Model router is not configured")
-        with self._tracer.start_span(
+        with self._operations.start_span(
             "lre.routing.plan",
             {"routing.strategy": request.routing_strategy.value},
         ):
-            plan = self._router.plan(request, available_providers=self._providers)
-        candidates = plan.candidates[: self._max_fallbacks + 1]
+            plan = self._plan(self._router, request, execution)
+        candidates = plan.candidates
+        remaining_fallbacks = self._max_fallbacks
         attempts: list[RoutingAttempt] = []
         last_error: ProviderError | None = None
 
         for profile in candidates:
+            if attempts and remaining_fallbacks == 0:
+                break
             provider = self._providers[profile.provider]
             routed_request = request.model_copy(
                 update={"provider": profile.provider, "model": profile.model}
             )
             received_content = False
             try:
-                execution.require_cost_tracking(profile)
-                routed_request, reservation = self._reserve(execution, routed_request, profile)
-                events = self._call_provider_stream(
-                    provider,
-                    routed_request,
-                    model_name=profile.model,
-                )
-                async with aclosing(events):
-                    async for event in events:
-                        if not profile.matches_response(event.provider, event.model):
+                with self._circuits.attempt(provider.name):
+                    execution.require_cost_tracking(profile)
+                    routed_request, reservation = self._reserve(
+                        execution, routed_request, profile, plan
+                    )
+                    if attempts:
+                        remaining_fallbacks -= 1
+                        self._operations.emit("fallback.count")
+                    events = self._call_provider_stream(
+                        provider,
+                        routed_request,
+                        model_name=profile.model,
+                    )
+                    async with aclosing(events):
+                        async for event in events:
+                            if not profile.matches_response(event.provider, event.model):
+                                raise ProviderResponseError(
+                                    "Stream identity differs from routed profile"
+                                )
+                            if event.event_type == "chunk":
+                                received_content = True
+                                yield event
+                                continue
+                            if event.usage is None:
+                                raise ProviderResponseError(
+                                    "Provider stream completed without usage metadata"
+                                )
+                            self._operations.usage(event.usage, profile)
+                            execution.record_usage(event.usage, profile, reservation)
+                            attempts.append(
+                                RoutingAttempt(
+                                    provider=profile.provider,
+                                    model=profile.model,
+                                    outcome="succeeded",
+                                )
+                            )
+                            decision = RoutingDecision(
+                                strategy=plan.strategy,
+                                selected_provider=profile.provider,
+                                selected_model=profile.model,
+                                reason=plan.reason_for(profile),
+                                attempts=attempts,
+                            )
+                            break
+                        else:
                             raise ProviderResponseError(
-                                "Stream identity differs from routed profile"
+                                "Provider stream ended without a completion event"
                             )
-                        if event.event_type == "chunk":
-                            received_content = True
-                            yield event
-                            continue
-                        if event.usage is None:
-                            raise ProviderResponseError(
-                                "Provider stream completed without usage metadata"
-                            )
-                        execution.record_usage(event.usage, profile, reservation)
-                        attempts.append(
-                            RoutingAttempt(
-                                provider=profile.provider,
-                                model=profile.model,
-                                outcome="succeeded",
-                            )
-                        )
-                        decision = RoutingDecision(
-                            strategy=plan.strategy,
-                            selected_provider=profile.provider,
-                            selected_model=profile.model,
-                            reason=plan.reason,
-                            attempts=attempts,
-                        )
-                        yield event.model_copy(update={"routing_decision": decision})
-                        return
-                raise ProviderResponseError("Provider stream ended without a completion event")
+                yield event.model_copy(update={"routing_decision": decision})
+                return
             except (
                 ProviderUnavailableError,
                 ProviderTimeoutError,
@@ -521,7 +602,10 @@ class ReliabilityEngine:
                 [message.model_dump(mode="json") for message in request.messages],
                 separators=(",", ":"),
             )
-        with self._tracer.start_span("lre.provider.generate", attributes) as span:
+        with (
+            self._operations.attempt(provider.name),
+            self._operations.start_span("lre.provider.generate", attributes) as span,
+        ):
             try:
                 response = await provider.generate(request)
             except Exception as exc:
@@ -547,10 +631,13 @@ class ReliabilityEngine:
                 separators=(",", ":"),
             )
         response_parts: list[str] | None = [] if self._include_content_in_traces else None
-        with self._tracer.start_span(
-            "lre.provider.generate_stream",
-            attributes,
-        ) as span:
+        with (
+            self._operations.attempt(provider.name),
+            self._operations.start_span(
+                "lre.provider.generate_stream",
+                attributes,
+            ) as span,
+        ):
             try:
                 terminal: GenerateStreamEvent | None = None
                 events = provider.generate_stream(request)
@@ -573,6 +660,11 @@ class ReliabilityEngine:
 
     async def aclose(self) -> None:
         errors: list[Exception] = []
+        if self._context_manager is not None:
+            try:
+                await self._context_manager.aclose()
+            except Exception as exc:
+                errors.append(exc)
         closed: set[int] = set()
         for provider in self._providers.values():
             provider_id = id(provider)

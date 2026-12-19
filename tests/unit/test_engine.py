@@ -979,3 +979,106 @@ async def test_shutdown_collects_errors_once_per_provider() -> None:
         await engine.aclose()
     assert closed == ["first", "healthy", "last"]
     assert [str(exc) for exc in error.value.exceptions] == ["first", "last"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_estimated_routing_prices_each_candidate_once(stream: bool) -> None:
+    from lre.core.models import RoutingStrategy
+
+    counted = []
+
+    def count(request: GenerateRequest) -> int:
+        counted.append(request.model)
+        return 10000
+
+    providers = {
+        name: FakeProvider(name, usage=Usage(input_tokens=10000, output_tokens=10))
+        for name in ("a", "b")
+    }
+    router = ModelRouter(
+        [
+            _profile("a", "cheap-input", 0.1).model_copy(update={"output_cost_per_million": 2}),
+            _profile("b", "balanced", 0.5),
+        ]
+    )
+    engine = ReliabilityEngine(providers, router=router, input_token_counter=count)
+    request = GenerateRequest(
+        messages=[Message(role=MessageRole.USER, content="test")],
+        max_tokens=100,
+        routing_strategy=RoutingStrategy.ESTIMATED_COST,
+    )
+    if stream:
+        response = [event async for event in engine.generate_stream(request)][-1]
+    else:
+        response = await engine.generate(request)
+    assert response.provider == "a"
+    assert counted == ["cheap-input", "balanced"]
+    assert "0.0012" in response.routing_decision.reason
+    assert "test-v1" in response.routing_decision.reason
+    assert (await engine.generate(request.model_copy(update={"max_tokens": 5000}))).provider == "b"
+
+
+@pytest.mark.asyncio
+async def test_estimated_routing_skips_unaffordable_input() -> None:
+    from lre.core.models import RoutingStrategy
+
+    engine = ReliabilityEngine(
+        {
+            name: FakeProvider(name, usage=Usage(input_tokens=1, output_tokens=1))
+            for name in ("a", "b")
+        },
+        router=ModelRouter([_profile("a", "a", 0), _profile("b", "b", 1)]),
+        input_token_counter=lambda req: 100 if req.model == "a" else 1,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_total_tokens=100, max_cost_usd=0.001)),
+    )
+    result = await engine.generate(
+        GenerateRequest(
+            messages=[Message(role=MessageRole.USER, content="test")],
+            max_tokens=10,
+            routing_strategy=RoutingStrategy.ESTIMATED_COST,
+        )
+    )
+    assert result.provider == "b"
+
+
+@pytest.mark.asyncio
+async def test_estimated_routing_prefers_full_output_over_truncation() -> None:
+    from lre.core.models import RoutingStrategy
+
+    engine = ReliabilityEngine(
+        {name: FakeProvider(name) for name in ("a", "b")},
+        router=ModelRouter([_profile("a", "a", 0), _profile("b", "b", 1)]),
+        input_token_counter=lambda req: 99 if req.model == "a" else 1,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_total_tokens=100)),
+    )
+    result = await engine.generate(
+        GenerateRequest(
+            messages=[Message(role=MessageRole.USER, content="test")],
+            max_tokens=10,
+            routing_strategy=RoutingStrategy.ESTIMATED_COST,
+        )
+    )
+    assert result.provider == "b"
+
+
+@pytest.mark.asyncio
+async def test_estimated_routing_bypasses_open_circuit_without_fallback() -> None:
+    from lre.core.circuit import CircuitBreakerPolicy
+    from lre.core.models import RoutingStrategy
+
+    first = FakeProvider("a", error=ProviderUnavailableError("offline"))
+    engine = ReliabilityEngine(
+        {"a": first, "b": FakeProvider("b")},
+        router=ModelRouter([_profile("a", "a", 0), _profile("b", "b", 1)]),
+        circuit_breaker=CircuitBreakerPolicy(failure_threshold=1),
+        max_fallbacks=0,
+    )
+    request = GenerateRequest(
+        messages=[Message(role=MessageRole.USER, content="test")],
+        routing_strategy=RoutingStrategy.ESTIMATED_COST,
+    )
+    with pytest.raises(ProviderUnavailableError):
+        await engine.generate(request)
+    assert (await engine.generate(request)).provider == "b"
+    assert first.calls == 1

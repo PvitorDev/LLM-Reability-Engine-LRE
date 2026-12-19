@@ -426,3 +426,45 @@ def test_full_queue_rejects_before_parsing() -> None:
             assert client.post("/generate", json={}).status_code == 503
         finally:
             client.portal.call(semaphore.release)
+
+
+def test_operational_queue_metrics() -> None:
+    from lre.observability import NullTracer
+
+    events = []
+
+    class Meter(NullTracer):
+        def record_metric(self, name, value, attributes):
+            events.append((name, value, attributes))
+
+    app = create_app(
+        LRESettings(max_concurrent_requests=1, queue_timeout_seconds=0.02),
+        provider_factory=lambda _: {"test": APIProvider()},
+        tracer=Meter(),
+    )
+    body = {"provider": "test", "messages": [{"role": "user", "content": "sensitive"}]}
+    with TestClient(app) as client:
+        assert client.portal
+        semaphore = app.state.lre_request_semaphore
+        client.portal.call(semaphore.acquire)
+        try:
+            assert client.post("/generate", json=body).status_code == 503
+        finally:
+            client.portal.call(semaphore.release)
+        assert client.post("/generate", json=body).status_code == 200
+    assert [v for n, v, _ in events if n == "lre.queue.depth"] == [1, -1]
+    assert any(n == "lre.queue.wait.duration" and v > 0 for n, v, _ in events)
+    assert any(n == "lre.requests.rejected" for n, _, _ in events)
+    assert "sensitive" not in repr(events)
+
+
+def test_api_breaker_is_opt_in() -> None:
+    provider = APIProvider()
+    provider.error = ProviderUnavailableError("offline")
+    settings = LRESettings(circuit_breaker={"failure_threshold": 1})
+    app = create_app(settings, provider_factory=lambda _: {"test": provider})
+    body = {"provider": "test", "messages": [{"role": "user", "content": "hi"}]}
+    with TestClient(app) as client:
+        assert client.post("/generate", json=body).status_code == 502
+        provider.error = None
+        assert client.post("/generate", json=body).status_code == 503

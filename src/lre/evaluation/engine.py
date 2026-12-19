@@ -1,9 +1,11 @@
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Protocol
 
-from lre.core.models import GenerateRequest, GenerateResponse
+from lre.core.models import GenerateRequest, GenerateResponse, Usage
 from lre.cost import CostLedger, CostSource
 from lre.evaluation.models import (
     AssertionKind,
@@ -29,6 +31,20 @@ class SemanticEvaluator(Protocol):
         case: EvaluationCase,
         response: GenerateResponse,
     ) -> float: ...
+
+
+@dataclass(frozen=True)
+class CaseOutcome:
+    deterministic: DeterministicCaseResult
+    semantic: SemanticCaseResult | None
+    content: EvaluationContent | None
+    usage: tuple[str, str, Usage] | None
+
+    @property
+    def error(self) -> str | None:
+        return self.deterministic.generation_error_type or (
+            self.semantic.error_type if self.semantic else None
+        )
 
 
 class EvaluationEngine:
@@ -58,71 +74,80 @@ class EvaluationEngine:
     ) -> EvaluationReport:
         started_at = datetime.now(UTC)
         started_clock = perf_counter()
-        cost_ledger = CostLedger(CostSource(dataset.source.value))
-        deterministic_results: list[DeterministicCaseResult] = []
-        semantic_results: list[SemanticCaseResult] = []
-        content: list[EvaluationContent] = []
+        outcomes = [
+            await self.evaluate_case(case, include_content=include_content)
+            for case in dataset.cases
+        ]
+        return self.build_report(dataset, outcomes, started_at, started_clock)
 
-        for case in dataset.cases:
+    async def evaluate_case(
+        self,
+        case: EvaluationCase,
+        *,
+        include_content: bool = False,
+        timeout_seconds: float | None = None,
+        skip_error: str | None = None,
+    ) -> CaseOutcome:
+        error = skip_error
+        response = None
+        semantic = None
+        evaluator = self._semantic_evaluator
+        if error is None:
             try:
-                response = await self._generate(case.request)
+                async with asyncio.timeout(timeout_seconds):
+                    response = await self._generate(case.request)
+                    if evaluator is not None:
+                        semantic = await self._evaluate_semantic(case.case_id, case, response)
             except Exception as exc:
-                failure_type = type(exc).__name__
-                deterministic_results.append(
-                    DeterministicCaseResult(
-                        case_id=case.case_id,
-                        generation_error_type=failure_type,
-                        skipped_assertions=len(case.assertions),
-                    )
-                )
-                if self._semantic_evaluator is not None:
-                    semantic_results.append(
-                        SemanticCaseResult(
-                            case_id=case.case_id,
-                            evaluator=self._semantic_evaluator.name,
-                            error_type=failure_type,
-                        )
-                    )
-                if include_content:
-                    content.append(
-                        EvaluationContent(
-                            case_id=case.case_id,
-                            input_messages=tuple(case.request.messages),
-                        )
-                    )
-                continue
+                error = type(exc).__name__
+        if error and evaluator is not None:
+            semantic = SemanticCaseResult(
+                case_id=case.case_id, evaluator=evaluator.name, error_type=error
+            )
+        if response is None:
+            result = DeterministicCaseResult(
+                case_id=case.case_id,
+                generation_error_type=error,
+                skipped_assertions=len(case.assertions),
+            )
+        else:
+            result = DeterministicCaseResult(
+                case_id=case.case_id,
+                assertions=tuple(
+                    self._evaluate_assertion(item.kind, item.name, item.expected, response.content)
+                    for item in case.assertions
+                ),
+            )
+        content = None
+        if include_content:
+            content = EvaluationContent(
+                case_id=case.case_id,
+                input_messages=tuple(case.request.messages),
+                response_content=response.content if response else None,
+            )
+        return CaseOutcome(
+            result,
+            semantic,
+            content,
+            (response.provider, response.model, response.usage) if response else None,
+        )
 
-            cost_ledger.record_usage(
-                response.usage,
-                provider=response.provider,
-                model=response.model,
-                profile=self._pricing_profiles.get((response.provider, response.model)),
-            )
-            deterministic_results.append(
-                DeterministicCaseResult(
-                    case_id=case.case_id,
-                    assertions=tuple(
-                        self._evaluate_assertion(
-                            assertion.kind,
-                            assertion.name,
-                            assertion.expected,
-                            response.content,
-                        )
-                        for assertion in case.assertions
-                    ),
-                )
-            )
-            if self._semantic_evaluator is not None:
-                semantic_results.append(
-                    await self._evaluate_semantic(case.case_id, case, response)
-                )
-            if include_content:
-                content.append(
-                    EvaluationContent(
-                        case_id=case.case_id,
-                        input_messages=tuple(case.request.messages),
-                        response_content=response.content,
-                    )
+    def build_report(
+        self,
+        dataset: EvaluationDataset,
+        outcomes: list[CaseOutcome],
+        started_at: datetime,
+        started_clock: float,
+    ) -> EvaluationReport:
+        cost_ledger = CostLedger(CostSource(dataset.source.value))
+        for outcome in outcomes:
+            if outcome.usage is not None:
+                provider, model, usage = outcome.usage
+                cost_ledger.record_usage(
+                    usage,
+                    provider=provider,
+                    model=model,
+                    profile=self._pricing_profiles.get((provider, model)),
                 )
 
         return EvaluationReport(
@@ -131,9 +156,9 @@ class EvaluationEngine:
             started_at=started_at,
             completed_at=datetime.now(UTC),
             duration_seconds=perf_counter() - started_clock,
-            deterministic_results=tuple(deterministic_results),
-            semantic_results=tuple(semantic_results),
-            content=tuple(content),
+            deterministic_results=tuple(o.deterministic for o in outcomes),
+            semantic_results=tuple(o.semantic for o in outcomes if o.semantic is not None),
+            content=tuple(o.content for o in outcomes if o.content is not None),
             usage_cost=cost_ledger.report(),
         )
 

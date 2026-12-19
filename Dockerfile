@@ -12,7 +12,9 @@ COPY src ./src
 COPY docker/entrypoint.sh /usr/local/bin/lre-entrypoint
 COPY docker/healthcheck.py /usr/local/bin/lre-healthcheck.py
 
+ARG LRE_OTEL_ENABLED=false
 RUN python -m pip install ".[server]" \
+    && if [ "$LRE_OTEL_ENABLED" = "true" ]; then python -m pip install ".[server,observability]"; fi \
     && python -c "from importlib import metadata; d = metadata.distribution('llm-reliability-engine'); assert any(str(p).endswith('/licenses/LICENSE') and p.locate().is_file() for p in d.files)" \
     && groupadd --system --gid 10001 lre \
     && useradd --system --uid 10001 --gid lre --no-create-home --shell /usr/sbin/nologin lre \

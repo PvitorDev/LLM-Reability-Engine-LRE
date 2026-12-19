@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from lre.core.circuit import CircuitBreakerPolicy
+
 
 def is_loopback_host(host: str) -> bool:
     normalized_host = host.strip().rstrip(".").lower()
@@ -29,6 +31,8 @@ class LRESettings(BaseSettings):
     app_name: str = "LLM Reliability Engine"
     environment: str = "development"
     debug: bool = False
+    otel_enabled: bool = False
+    circuit_breaker: CircuitBreakerPolicy | None = None
     host: str = Field(default="127.0.0.1", min_length=1)
     port: int = Field(default=8000, gt=0, le=65535)
     log_level: str = "INFO"
@@ -39,6 +43,10 @@ class LRESettings(BaseSettings):
     request_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
     max_queued_requests: int = Field(default=32, ge=0)
     max_concurrent_requests: int = Field(default=16, gt=0)
+    anthropic_api_key: SecretStr | None = None
+    anthropic_model: str | None = None
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str | None = None
     openai_api_key: SecretStr | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str | None = None

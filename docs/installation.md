@@ -1,6 +1,6 @@
 # Installation
 
-LRE supports Python 3.13 and newer. Python 3.12 is not supported or validated.
+LRE requires Python 3.12 or newer. CI tests 3.12, 3.13 and 3.14.
 
 ## Embedded SDK
 
@@ -56,10 +56,10 @@ No package or container publication is performed by these commands.
 
 CI and Docker use `constraints.txt` for pinned dependencies. The public package
 keeps its compatibility ranges. To refresh the constraints from PowerShell with
-uv and Python 3.13, run the following command and review the diff.
+uv and Python 3.12, run the following command and review the diff.
 
 ```powershell
-'hatchling' | uv pip compile pyproject.toml - --all-extras --universal --python-version 3.13 --only-binary :all: --no-header --no-annotate --upgrade --output-file constraints.txt
+'hatchling' | uv pip compile pyproject.toml - --all-extras --universal --python-version 3.12 --only-binary :all: --no-header --no-annotate --upgrade --output-file constraints.txt
 ```
 
 The workflow pins checkout v4 and setup-python v5 by commit. Docker uses the
