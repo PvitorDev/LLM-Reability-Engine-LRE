@@ -24,6 +24,8 @@ def test_compose_passes_provider_and_admission_settings() -> None:
         "MAX_QUEUED_REQUESTS",
         "REQUEST_TIMEOUT_SECONDS",
         "CORS_ALLOWED_ORIGINS",
+        "CIRCUIT_BREAKER",
+        "OTEL_ENABLED",
     ):
         assert f"LRE_{key}: " in compose and "${LRE_" + key + ":-" in compose
 

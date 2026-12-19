@@ -98,3 +98,11 @@ environment. Do not pass credentials as command-line arguments.
 - `504` when the overall HTTP generation deadline expires before headers.
   A timeout after streaming starts is reported as an SSE error.
 - `500`: unexpected internal error; internal details are not returned.
+
+## Provider availability
+
+Set `LRE_CIRCUIT_BREAKER` to a JSON object to enable per-provider circuit
+breakers. When a circuit blocks a non-streaming generation, the API returns
+HTTP 503. A generation failure after an SSE response starts produces an
+`error` event. The caller must check for a terminal `completed` event.
+See the [operational guide](operations.md) for policy settings and metrics.

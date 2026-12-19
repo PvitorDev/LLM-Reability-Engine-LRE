@@ -226,6 +226,8 @@ real credentials out of source control.
 | `LRE_LOG_LEVEL` | `INFO` | Server log level |
 | `LRE_API_AUTH_TOKEN` | unset | Bearer token; required for non-loopback bind |
 | `LRE_CORS_ALLOWED_ORIGINS` | empty | Explicit HTTP(S) CORS origin allowlist |
+| `LRE_OTEL_ENABLED` | `false` | Enable the optional OpenTelemetry adapter |
+| `LRE_CIRCUIT_BREAKER` | `null` | JSON policy for transient provider failures |
 | `LRE_MAX_REQUEST_BYTES` | `1048576` | Maximum request body size (1 MiB) |
 | `LRE_MAX_QUEUED_REQUESTS` | `32` | Waiting requests per worker (0 disables waiting) |
 | `LRE_QUEUE_TIMEOUT_SECONDS` | `5` | Maximum admission wait |
@@ -413,6 +415,13 @@ is harness runtime, not provider latency; it does not measure real model
 performance, loop prevention or context preservation. Cost remains `null` unless
 an operator supplies a complete versioned pricing profile. See
 [benchmark limitations and pricing inputs](docs/benchmark.md).
+
+## Operational reliability
+
+The [operational guide](docs/operations.md) covers provider circuit breakers,
+session quotas and expiration, background cleanup and metrics. The new policies
+are opt-in. Existing applications can continue to use the base SDK without
+OpenTelemetry.
 
 ## OpenTelemetry
 
