@@ -25,6 +25,7 @@ from lre.core.exceptions import (
 from lre.core.models import Message, MessageRole
 from lre.observability import Tracer
 from lre.observability.operations import Operations
+from lre.retrieval.adaptive import ContextPolicy, RetrievalReport, retrieve
 from lre.sessions import SessionPolicy, Sessions
 
 TokenCounter = Callable[[tuple[Message, ...]], int]
@@ -40,6 +41,8 @@ class ContextWindow(BaseModel):
     token_count: int = Field(ge=0)
     omitted_message_ids: tuple[str, ...] = ()
     integrity_verified: Literal[True] = True
+    selected_message_ids: tuple[str, ...] = ()
+    retrieval: RetrievalReport | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,8 +276,32 @@ class ContextManager:
             self._save_turn(turn, None)
             return turn.window
 
+    def retrieve(
+        self,
+        tenant_id: str,
+        session_id: str,
+        query: str,
+        *,
+        max_tokens: int,
+        policy: ContextPolicy | None = None,
+    ) -> ContextWindow:
+        message = Message(role=MessageRole.USER, content=query)
+        return self._prepare_turn(
+            tenant_id,
+            session_id,
+            (message,),
+            max_tokens=max_tokens,
+            policy=policy or ContextPolicy(),
+        ).window
+
     def _prepare_turn(
-        self, tenant_id: str, session_id: str, messages: tuple[Message, ...], *, max_tokens: int
+        self,
+        tenant_id: str,
+        session_id: str,
+        messages: tuple[Message, ...],
+        *,
+        max_tokens: int,
+        policy: ContextPolicy | None = None,
     ) -> _PendingTurn:
         with self._lock:
             key = self._session_key(tenant_id, session_id)
@@ -301,12 +328,44 @@ class ContextManager:
                 candidate_manifest,
                 required,
             )
-            selected_records, selected_tokens = self._select_records(
-                retained_records,
-                candidate_manifest,
-                max_tokens,
-                required,
-            )
+            report = None
+            selected_history: tuple[str, ...] = ()
+            if policy is None:
+                selected_records, selected_tokens = self._select_records(
+                    retained_records,
+                    candidate_manifest,
+                    max_tokens,
+                    required,
+                )
+            else:
+                self._verify_records(retained_records, candidate_manifest)
+                history_size = len(retained_records) - len(messages)
+                indices, selected_tokens, report = retrieve(
+                    tuple(self._decode(r) for r in retained_records),
+                    [r.message_id for r in retained_records],
+                    [r.priority for r in retained_records],
+                    {
+                        i
+                        for i, r in enumerate(retained_records)
+                        if r.critical or r.message_id in required
+                    },
+                    history_size,
+                    policy,
+                    max_tokens,
+                    self._count_tokens,
+                    self._additive_tokens,
+                )
+                selected_records = [retained_records[i] for i in indices]
+                selected_history = tuple(
+                    retained_records[i].message_id for i in indices if i < history_size
+                )
+                self._operations.emit("context.selected_tokens", selected_tokens)
+                if report.expanded:
+                    self._operations.emit("context.expansions")
+                if report.quality.relevance_coverage is not None:
+                    self._operations.emit(
+                        "context.relevance_coverage", report.quality.relevance_coverage
+                    )
             self._verify_records(records, original_manifest)
             selected_ids = {record.message_id for record in selected_records}
             retention_reasons = {record.message_id: reason for record, reason in retention_discards}
@@ -322,7 +381,13 @@ class ContextManager:
                 token_count=selected_tokens,
                 omitted_message_ids=tuple(record.message_id for record, _ in omitted_records),
                 integrity_verified=True,
+                retrieval=report,
+                selected_message_ids=selected_history,
             )
+            if policy is not None:
+                return _PendingTurn(
+                    window, revision, retained_records, candidate_manifest, retention_discards
+                )
             return _PendingTurn(
                 window, revision, selected_records, candidate_manifest, omitted_records
             )

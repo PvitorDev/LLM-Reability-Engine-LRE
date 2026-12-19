@@ -6,7 +6,7 @@ import logging
 import time
 import weakref
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from decimal import Decimal
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 from uuid import uuid4
@@ -40,6 +40,7 @@ from lre.routing.router import ModelRouter, RoutePlan
 
 if TYPE_CHECKING:
     from lre.context import ContextManager, _PendingTurn
+    from lre.retrieval import ContextPolicy
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -115,6 +116,50 @@ class ReliabilityEngine:
         return execution.reserve_call(request, profile, inputs)
 
     async def generate_stream(
+        self,
+        request: GenerateRequest,
+        *,
+        execution: GuardrailExecution | None = None,
+        tenant_id: str | None = None,
+        session_id: str | None = None,
+        context_max_tokens: int | None = None,
+        context_policy: ContextPolicy | None = None,
+    ) -> AsyncGenerator[GenerateStreamEvent]:
+        if (
+            tenant_id is None
+            and session_id is None
+            and context_max_tokens is None
+            and context_policy is None
+        ):
+            async with aclosing(self._generate_stream(request, execution=execution)) as events:
+                async for event in events:
+                    yield event
+            return
+        if tenant_id is None or session_id is None or context_max_tokens is None:
+            raise ValueError("Session identifiers and context_max_tokens are required")
+        key = (tenant_id, session_id)
+        active = execution or self._guardrails.begin()
+        async with self._session_scope(key, active):
+            turn = await self._prepare_context(request, key, context_max_tokens, context_policy)
+            prepared = GenerateRequest.model_validate(
+                {**request.model_dump(), "messages": turn.window.messages}
+            )
+            parts: list[str] = []
+            terminal = None
+            async with aclosing(self._generate_stream(prepared, execution=active)) as events:
+                async for event in events:
+                    if event.event_type == "completed":
+                        terminal = event
+                        break
+                    if event.content:
+                        parts.append(event.content)
+                    yield event
+            if terminal is None:
+                raise ProviderResponseError("Incomplete session stream")
+            await self._commit_context(turn, "".join(parts))
+        yield terminal
+
+    async def _generate_stream(
         self,
         request: GenerateRequest,
         *,
@@ -206,6 +251,7 @@ class ReliabilityEngine:
         tenant_id: str | None = None,
         session_id: str | None = None,
         context_max_tokens: int | None = None,
+        context_policy: ContextPolicy | None = None,
     ) -> GenerateResponse:
         with (
             self._operations.request("generate"),
@@ -218,6 +264,7 @@ class ReliabilityEngine:
                     execution=execution,
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    context_policy=context_policy,
                     context_max_tokens=context_max_tokens,
                 )
             except Exception as exc:
@@ -232,9 +279,10 @@ class ReliabilityEngine:
         tenant_id: str | None,
         session_id: str | None,
         context_max_tokens: int | None,
+        context_policy: ContextPolicy | None,
     ) -> GenerateResponse:
         context_values = (tenant_id, session_id, context_max_tokens)
-        if all(value is None for value in context_values):
+        if context_policy is None and all(value is None for value in context_values):
             return await self._generate(request, execution=execution)
         if any(value is None for value in context_values):
             raise ValueError(
@@ -246,8 +294,23 @@ class ReliabilityEngine:
             raise ValueError("Context settings are incomplete")
 
         key = (tenant_id, session_id)
-        context_lock = self._context_locks.setdefault(key, asyncio.Lock())
         active = execution or self._guardrails.begin()
+        async with self._session_scope(key, active):
+            return await self._generate(
+                request,
+                execution=active,
+                context_key=key,
+                context_max_tokens=context_max_tokens,
+                context_policy=context_policy,
+            )
+
+    @asynccontextmanager
+    async def _session_scope(
+        self, key: tuple[str, str], active: GuardrailExecution
+    ) -> AsyncGenerator[None]:
+        if self._context_manager is None:
+            raise ValueError("A context_manager is required for session context")
+        context_lock = self._context_locks.setdefault(key, asyncio.Lock())
         timeout = asyncio.timeout(active.policy.timeout_seconds)
         try:
             async with timeout, context_lock:
@@ -259,12 +322,7 @@ class ReliabilityEngine:
                         await self._run_in_thread(
                             manager._protect, key, lease, active.policy.timeout_seconds
                         )
-                    return await self._generate(
-                        request,
-                        execution=active,
-                        context_key=key,
-                        context_max_tokens=context_max_tokens,
-                    )
+                    yield
                 finally:
                     if lease is not None:
                         await self._run_in_thread(manager._release, key, lease)
@@ -280,6 +338,7 @@ class ReliabilityEngine:
         execution: GuardrailExecution | None,
         context_key: tuple[str, str] | None = None,
         context_max_tokens: int | None = None,
+        context_policy: ContextPolicy | None = None,
     ) -> GenerateResponse:
         active_execution = execution or self._guardrails.begin()
         task = asyncio.current_task()
@@ -296,6 +355,7 @@ class ReliabilityEngine:
                             guarded_request,
                             context_key,
                             context_max_tokens,
+                            context_policy,
                         )
                         guarded_request = GenerateRequest.model_validate(
                             {**guarded_request.model_dump(), "messages": turn.window.messages}
@@ -325,12 +385,8 @@ class ReliabilityEngine:
                         self._operations.usage(response.usage, None)
                         active_execution.record_usage(response.usage, None, reservation)
 
-                    if turn is not None and self._context_manager is not None:
-                        finish = self._context_manager._finish_turn
-                        if self._context_manager.uses_persistent_store:
-                            await self._run_in_thread(finish, turn, response.content)
-                        else:
-                            finish(turn, response.content)
+                    if turn is not None:
+                        await self._commit_context(turn, response.content)
                     return response
             except TimeoutError:
                 if not timeout.expired():
@@ -347,27 +403,39 @@ class ReliabilityEngine:
             if task is not None:
                 active_execution.unregister_task(task)
 
+    async def _commit_context(self, turn: _PendingTurn, content: str) -> None:
+        manager = self._context_manager
+        if manager is None:
+            raise ValueError("Context manager is required")
+        if manager.uses_persistent_store:
+            await self._run_in_thread(manager._finish_turn, turn, content)
+        else:
+            manager._finish_turn(turn, content)
+
     async def _prepare_context(
         self,
         request: GenerateRequest,
         context_key: tuple[str, str],
         max_tokens: int | None,
+        policy: ContextPolicy | None,
     ) -> _PendingTurn:
         if self._context_manager is None or max_tokens is None:
             raise ValueError("Context settings are incomplete")
         prepare = self._context_manager._prepare_turn
-        if self._context_manager.uses_persistent_store:
+        if self._context_manager.uses_persistent_store or policy is not None:
             window = await self._run_in_thread(
                 prepare,
                 *context_key,
                 tuple(request.messages),
                 max_tokens=max_tokens,
+                policy=policy,
             )
         else:
             window = prepare(
                 *context_key,
                 tuple(request.messages),
                 max_tokens=max_tokens,
+                policy=policy,
             )
         return window
 
