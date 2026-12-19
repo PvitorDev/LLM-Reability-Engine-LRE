@@ -5,7 +5,7 @@ between an application and its language-model providers. It provides an Embedded
 SDK and an optional Standalone HTTP API around the same asynchronous execution
 engine.
 
-The project is at version `0.1.0` and is under active development. It requires
+The [local Alpha candidate](docs/alpha-validation.md) is `0.2.0a1` and is under active development. It requires
 Python 3.12 or newer. CI covers 3.12, 3.13 and 3.14.
 
 ## What it provides
@@ -527,3 +527,11 @@ Additional guides: [installation](docs/installation.md),
 ## License
 
 LRE is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
+
+## Real provider validation
+
+Run the [opt-in provider checks and local benchmark](docs/provider-validation.md) with Ollama. External checks require explicit activation.
+
+## Adaptive session context
+
+[Retrieve related records, require evidence and configure bounded expansion](docs/adaptive-context.md) in the Python SDK.
