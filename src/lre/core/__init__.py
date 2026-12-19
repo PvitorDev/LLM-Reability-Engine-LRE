@@ -1,5 +1,7 @@
+from lre.core.circuit import CircuitBreakerPolicy
 from lre.core.engine import ReliabilityEngine
 from lre.core.exceptions import (
+    CircuitOpenError,
     ConfigurationError,
     ContextBudgetExceededError,
     ContextError,
@@ -22,6 +24,7 @@ from lre.core.exceptions import (
     ProviderStreamingUnsupportedError,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    SessionLimitError,
     ToolCallValidationError,
 )
 from lre.core.models import (
@@ -39,6 +42,8 @@ from lre.core.models import (
 
 __all__ = [
     "ConfigurationError",
+    "CircuitBreakerPolicy",
+    "CircuitOpenError",
     "ContextBudgetExceededError",
     "ContextError",
     "ContextPersistenceError",
@@ -65,6 +70,7 @@ __all__ = [
     "ProviderStreamingUnsupportedError",
     "ProviderTimeoutError",
     "ProviderUnavailableError",
+    "SessionLimitError",
     "ReliabilityEngine",
     "RoutingAttempt",
     "RoutingDecision",
