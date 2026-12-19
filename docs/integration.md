@@ -32,3 +32,31 @@ The final event contains provider usage when the provider reports it.
 Use the HTTP endpoints and request shapes described in
 [`api.md`](api.md). Client requests select a provider/model only; all endpoint
 addresses and credentials remain configured on the server.
+
+## Estimated cost routing
+
+With a configured ModelRouter, select the strategy on an SDK request.
+
+```python
+from lre.core.models import GenerateRequest, RoutingStrategy
+
+request = GenerateRequest(
+    messages=messages,
+    routing_strategy=RoutingStrategy.ESTIMATED_COST,
+    max_tokens=500,
+)
+response = await engine.generate(request)
+```
+
+For each eligible model the engine prices the prepared input and requested
+output using the profile's two rates per million tokens. It prefers models
+that fit the full output budget and breaks price ties by latency, provider
+and model. Open circuits are skipped until recovery probes are available.
+Both generation paths record the estimate and pricing version in the routing
+decision. The estimate uses the requested limit before any further budget
+caps. Usage accounting uses the provider's reported tokens.
+
+Supply a model-aware input_token_counter to ReliabilityEngine for accurate
+estimates. Without one the SDK approximates input using UTF-8 bytes plus
+three per message. A financial guardrail requires an explicit counter.
+The default COST strategy continues to compare the sum of unit rates.
