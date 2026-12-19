@@ -24,8 +24,6 @@ from lre.core.models import (
     GenerateRequest,
     GenerateResponse,
     GenerateStreamEvent,
-    Message,
-    MessageRole,
     RoutingAttempt,
     RoutingDecision,
 )
@@ -36,7 +34,7 @@ from lre.routing.models import ModelProfile
 from lre.routing.router import ModelRouter
 
 if TYPE_CHECKING:
-    from lre.context import ContextManager
+    from lre.context import ContextManager, _PendingTurn
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -237,11 +235,15 @@ class ReliabilityEngine:
             timeout = asyncio.timeout(active_execution.policy.timeout_seconds)
             try:
                 async with timeout:
+                    turn = None
                     if context_key is not None:
-                        guarded_request = await self._prepare_context(
+                        turn = await self._prepare_context(
                             guarded_request,
                             context_key,
                             context_max_tokens,
+                        )
+                        guarded_request = GenerateRequest.model_validate(
+                            {**guarded_request.model_dump(), "messages": turn.window.messages}
                         )
                     if self._router is not None:
                         response = await self._generate_with_routing(
@@ -266,8 +268,12 @@ class ReliabilityEngine:
                         response = await self._call_provider(provider, guarded_request)
                         active_execution.record_usage(response.usage, None, reservation)
 
-                    if context_key is not None and response.content:
-                        await self._append_response(context_key, response.content)
+                    if turn is not None and self._context_manager is not None:
+                        finish = self._context_manager._finish_turn
+                        if self._context_manager.uses_persistent_store:
+                            await self._run_in_thread(finish, turn, response.content)
+                        else:
+                            finish(turn, response.content)
                     return response
             except TimeoutError:
                 if not timeout.expired():
@@ -289,10 +295,10 @@ class ReliabilityEngine:
         request: GenerateRequest,
         context_key: tuple[str, str],
         max_tokens: int | None,
-    ) -> GenerateRequest:
+    ) -> _PendingTurn:
         if self._context_manager is None or max_tokens is None:
             raise ValueError("Context settings are incomplete")
-        prepare = self._context_manager.append_and_compact
+        prepare = self._context_manager._prepare_turn
         if self._context_manager.uses_persistent_store:
             window = await self._run_in_thread(
                 prepare,
@@ -306,25 +312,7 @@ class ReliabilityEngine:
                 tuple(request.messages),
                 max_tokens=max_tokens,
             )
-        return GenerateRequest.model_validate({**request.model_dump(), "messages": window.messages})
-
-    async def _append_response(
-        self,
-        context_key: tuple[str, str],
-        content: str,
-    ) -> None:
-        if self._context_manager is None:
-            raise ValueError("A context_manager is required for session context")
-        append = self._context_manager.append
-        message = Message(role=MessageRole.ASSISTANT, content=content)
-        if self._context_manager.uses_persistent_store:
-            await self._run_in_thread(
-                append,
-                *context_key,
-                message,
-            )
-        else:
-            append(*context_key, message)
+        return window
 
     @staticmethod
     async def _run_in_thread(
@@ -584,9 +572,15 @@ class ReliabilityEngine:
             yield terminal
 
     async def aclose(self) -> None:
+        errors: list[Exception] = []
         closed: set[int] = set()
         for provider in self._providers.values():
             provider_id = id(provider)
             if provider_id not in closed:
-                await provider.aclose()
                 closed.add(provider_id)
+                try:
+                    await provider.aclose()
+                except Exception as exc:
+                    errors.append(exc)
+        if errors:
+            raise ExceptionGroup("Provider shutdown failed", errors)

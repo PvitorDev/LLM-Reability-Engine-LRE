@@ -904,3 +904,78 @@ async def test_cost_reconciliation_still_blocks_overreported_usage() -> None:
         )
     assert exc.value.code == "max_cost_usd"
     assert provider.calls == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_turn_failure_preserves_history(cancel: bool) -> None:
+    manager = ContextManager(len)
+    manager.create_session("t", "s")
+    original = Message(role=MessageRole.USER, content="history")
+    manager.append("t", "s", original)
+    provider = FakeProvider(
+        "test", error=ProviderUnavailableError("offline"), delay_seconds=1 if cancel else 0
+    )
+    engine = ReliabilityEngine({"test": provider}, context_manager=manager)
+    task = asyncio.create_task(
+        engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="question")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=1,
+        )
+    )
+    if cancel:
+        await asyncio.sleep(0)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else ProviderUnavailableError):
+        await task
+    assert manager.get_messages("t", "s") == (original,)
+
+
+async def test_turn_detects_concurrent_writer(tmp_path: Path) -> None:
+    from lre.core.exceptions import ContextPersistenceError
+
+    path = tmp_path / "turn.db"
+    manager = ContextManager(len, store=SQLiteContextStore(path))
+    other = ContextManager(len, store=SQLiteContextStore(path))
+    manager.create_session("t", "s")
+    external = Message(role=MessageRole.USER, content="other")
+
+    class Writer(FakeProvider):
+        async def generate(self, request: GenerateRequest) -> GenerateResponse:
+            assert other.get_messages("t", "s") == ()
+            other.append("t", "s", external)
+            return await super().generate(request)
+
+    engine = ReliabilityEngine({"test": Writer("test")}, context_manager=manager)
+    with pytest.raises(ContextPersistenceError, match="changed"):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="q")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=2,
+        )
+    assert manager.get_messages("t", "s") == (external,)
+
+
+async def test_shutdown_collects_errors_once_per_provider() -> None:
+    closed: list[str] = []
+
+    class Closing(FakeProvider):
+        async def aclose(self) -> None:
+            closed.append(self.name)
+            if self.name != "healthy":
+                raise RuntimeError(self.name)
+
+    first = Closing("first")
+    engine = ReliabilityEngine(
+        {"first": first, "alias": first, "healthy": Closing("healthy"), "last": Closing("last")}
+    )
+    with pytest.raises(ExceptionGroup) as error:
+        await engine.aclose()
+    assert closed == ["first", "healthy", "last"]
+    assert [str(exc) for exc in error.value.exceptions] == ["first", "last"]
