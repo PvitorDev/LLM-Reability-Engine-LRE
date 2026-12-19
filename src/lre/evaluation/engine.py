@@ -72,6 +72,7 @@ class EvaluationEngine:
                     DeterministicCaseResult(
                         case_id=case.case_id,
                         generation_error_type=failure_type,
+                        skipped_assertions=len(case.assertions),
                     )
                 )
                 if self._semantic_evaluator is not None:

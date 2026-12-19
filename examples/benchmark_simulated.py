@@ -110,6 +110,11 @@ async def _run(profile: ModelProfile | None) -> dict[str, object]:
                     else None
                 ),
                 "pricing_versions": list(run.report.usage_cost.pricing_versions),
+                "successful_generations": run.deterministic.successful_generations,
+                "generation_success_rate": run.deterministic.generation_success_rate,
+                "overall_success_rate": run.deterministic.overall_success_rate,
+                "assertion_coverage": run.deterministic.assertion_coverage,
+                "assertions_expected": run.deterministic.assertions_expected,
                 "assertion_pass_rate": run.deterministic.assertion_pass_rate,
             }
             for run in comparison.runs

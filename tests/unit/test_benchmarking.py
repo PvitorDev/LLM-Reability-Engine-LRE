@@ -177,3 +177,26 @@ async def test_benchmark_rejects_fabricated_deterministic_summary() -> None:
                 assertion_pass_rate=0.0,
             ),
         )
+
+
+async def test_generation_failures_affect_overall_success() -> None:
+    case = _dataset().cases[0]
+    cases = tuple(case.model_copy(update={"case_id": str(i)}) for i in range(3))
+    dataset = _dataset().model_copy(update={"cases": cases})
+    calls = 0
+
+    async def generate(request: GenerateRequest) -> GenerateResponse:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise TimeoutError
+        return await _generator("answer")(request)
+
+    result = await BenchmarkRunner().run(dataset, {"partial": EvaluationEngine(generate)})
+    summary = result.runs[0].deterministic
+    assert summary.assertion_pass_rate == 1
+    assert summary.successful_generations == 1
+    assert summary.generation_success_rate == 1 / 3
+    assert summary.overall_success_rate == 1 / 3
+    assert summary.assertions_expected == 3
+    assert summary.assertion_coverage == 1 / 3

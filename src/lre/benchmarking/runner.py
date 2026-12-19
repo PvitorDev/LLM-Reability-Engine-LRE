@@ -25,24 +25,7 @@ class BenchmarkRunner:
                 dataset,
                 include_content=include_content,
             )
-            deterministic_results = report.deterministic_results
-            assertion_results = tuple(
-                assertion
-                for case_result in deterministic_results
-                for assertion in case_result.assertions
-            )
-            passed = sum(assertion.passed for assertion in assertion_results)
-            total = len(assertion_results)
-            deterministic = DeterministicSummary(
-                case_count=len(deterministic_results),
-                generation_failures=sum(
-                    case_result.generation_error_type is not None
-                    for case_result in deterministic_results
-                ),
-                assertions_passed=passed,
-                assertions_total=total,
-                assertion_pass_rate=passed / total if total else None,
-            )
+            deterministic = DeterministicSummary.from_report(report)
             runs.append(
                 BenchmarkRun(
                     configuration_id=configuration_id,

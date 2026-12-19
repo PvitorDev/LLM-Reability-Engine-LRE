@@ -66,6 +66,7 @@ class DeterministicCaseResult(BaseModel):
     case_id: str
     assertions: tuple[AssertionResult, ...] = ()
     generation_error_type: str | None = None
+    skipped_assertions: int = Field(default=0, ge=0)
 
 
 class SemanticCaseResult(BaseModel):
