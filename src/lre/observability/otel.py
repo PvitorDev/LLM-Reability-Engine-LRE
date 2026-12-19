@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
+from threading import Lock
 from time import perf_counter
 from types import TracebackType
 from typing import Protocol, cast
@@ -19,8 +20,20 @@ _TRACE_ATTRIBUTES = frozenset(
     }
 )
 _CONTENT_ATTRIBUTES = frozenset({"prompt.content", "response.content"})
-_METRIC_ATTRIBUTES = frozenset(
-    {"lre.operation", "provider.name", "model.name", "routing.strategy", "error.type"}
+_METRIC_VALUES = {
+    "direction": {"input", "output"},
+    "operation": {"generate", "generate_stream"},
+    "reason": {"queue_full", "queue_timeout", "global", "tenant"},
+    "state": {"open", "closed", "half_open"},
+}
+_SPAN_NAMES = frozenset(
+    {
+        "lre.generate",
+        "lre.generate_stream",
+        "lre.provider.generate",
+        "lre.provider.generate_stream",
+        "lre.routing.plan",
+    }
 )
 
 
@@ -52,18 +65,28 @@ class _Histogram(Protocol):
 class _Counter(Protocol):
     def add(
         self,
-        amount: int,
+        amount: float,
         attributes: Mapping[str, TraceAttribute] | None = None,
     ) -> None: ...
 
 
+class _Gauge(Protocol):
+    def set(
+        self, amount: float, attributes: Mapping[str, TraceAttribute] | None = None
+    ) -> None: ...
+
+
 class _Meter(Protocol):
+    def create_gauge(self, name: str) -> _Gauge: ...
+
     def create_histogram(
         self,
         name: str,
         unit: str = "",
         description: str = "",
     ) -> _Histogram: ...
+
+    def create_up_down_counter(self, name: str) -> _Counter: ...
 
     def create_counter(
         self,
@@ -143,9 +166,55 @@ class OpenTelemetryTracer:
             unit="{error}",
             description="Number of failed LRE execution spans",
         )
+        self._providers: set[str] = set()
+        self._provider_lock = Lock()
+        self._sessions = meter.create_gauge("lre.sessions.active")
+        self._histograms = {
+            name: meter.create_histogram("lre." + name, unit="s")
+            for name in ("provider.latency", "queue.wait.duration")
+        }
+        self._counters = {
+            name: meter.create_counter("lre." + name)
+            for name in (
+                "requests.rejected",
+                "provider.failures",
+                "fallback.count",
+                "tokens.consumed",
+                "cost.estimated",
+                "guardrails.blocked",
+                "sessions.expired",
+                "sessions.discarded",
+                "sessions.rejected",
+                "circuit_breaker.transitions",
+            )
+        }
+        self._counters.update(
+            {
+                name: meter.create_up_down_counter("lre." + name)
+                for name in ("requests.active", "queue.depth")
+            }
+        )
         self._status_factory = trace_api.Status
         self._error_status = trace_api.StatusCode.ERROR
         self._include_content = include_content
+
+    def record_metric(self, name: str, value: float, attributes: Mapping[str, str]) -> None:
+        key = name.removeprefix("lre.")
+        labels = {
+            k: v for k, v in attributes.items() if k in _METRIC_VALUES and v in _METRIC_VALUES[k]
+        }
+        provider = attributes.get("provider")
+        if provider is not None:
+            with self._provider_lock:
+                if len(self._providers) < 32 and len(provider) <= 64:
+                    self._providers.add(provider)
+                labels["provider"] = provider if provider in self._providers else "other"
+        if key == "sessions.active":
+            self._sessions.set(value)
+        elif key in self._histograms:
+            self._histograms[key].record(value, labels)
+        elif key in self._counters:
+            self._counters[key].add(value, labels)
 
     def start_span(
         self,
@@ -217,7 +286,8 @@ class _OpenTelemetrySpanContext(AbstractContextManager[Span]):
         traceback: TracebackType | None,
     ) -> bool | None:
         if exc_type is not None:
-            self.set_error(exc_type.__name__)
+            with suppress(Exception):
+                self.set_error(exc_type.__name__)
         try:
             return self._span_context.__exit__(exc_type, exc_value, traceback)
         finally:
@@ -244,10 +314,4 @@ class _OpenTelemetrySpanContext(AbstractContextManager[Span]):
             self._error_recorded = True
 
     def _safe_metric_attributes(self) -> dict[str, TraceAttribute]:
-        metric_attributes = {
-            key: value
-            for key, value in self._attributes.items()
-            if key in _METRIC_ATTRIBUTES
-        }
-        metric_attributes["span.name"] = self._name
-        return metric_attributes
+        return {"span.name": self._name if self._name in _SPAN_NAMES else "other"}

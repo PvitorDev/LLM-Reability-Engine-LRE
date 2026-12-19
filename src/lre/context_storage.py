@@ -113,3 +113,65 @@ class SQLiteContextStore:
                 )
         except sqlite3.Error as exc:
             raise ContextPersistenceError("Unable to delete persisted context") from exc
+
+    def initialize_activity(self, now: float) -> None:
+        with self.transaction(), self._connection() as db:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(context_sessions)")}
+            if "last_activity" not in columns:
+                db.execute("ALTER TABLE context_sessions ADD COLUMN last_activity REAL")
+            db.execute(
+                "UPDATE context_sessions SET last_activity=? WHERE last_activity IS NULL", (now,)
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS context_activity ON context_sessions(last_activity)"
+            )
+            db.execute("""CREATE TABLE IF NOT EXISTS context_leases (
+                id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                deadline REAL NOT NULL)""")
+            db.execute("""CREATE INDEX IF NOT EXISTS lease_session
+                ON context_leases(tenant_id, session_id, deadline)""")
+
+    def count_sessions(self, tenant: str | None = None) -> int:
+        with self._connection() as db:
+            if tenant is None:
+                return int(db.execute("SELECT count(*) FROM context_sessions").fetchone()[0])
+            return int(
+                db.execute(
+                    "SELECT count(*) FROM context_sessions WHERE tenant_id=?", (tenant,)
+                ).fetchone()[0]
+            )
+
+    def touch(self, key: tuple[str, str], now: float, cutoff: float | None = None) -> bool:
+        with self._connection() as db:
+            result = db.execute(
+                """UPDATE context_sessions SET last_activity=?
+                WHERE tenant_id=? AND session_id=? AND
+                (? IS NULL OR last_activity IS NULL OR last_activity > ? OR EXISTS (
+                    SELECT 1 FROM context_leases WHERE tenant_id=? AND session_id=? AND deadline>?
+                ))""",
+                (now, *key, cutoff, cutoff, *key, now),
+            )
+            return result.rowcount == 1
+
+    def acquire_lease(self, key: tuple[str, str], lease: str, deadline: float) -> None:
+        with self._connection() as db:
+            db.execute("INSERT INTO context_leases VALUES(?,?,?,?)", (lease, *key, deadline))
+
+    def release_lease(self, key: tuple[str, str], lease: str, now: float) -> None:
+        with self._connection() as db:
+            if db.execute("DELETE FROM context_leases WHERE id=?", (lease,)).rowcount:
+                self.touch(key, now)
+
+    def expire_sessions(self, cutoff: float, now: float) -> list[tuple[str, str]]:
+        with self._connection() as db:
+            db.execute("DELETE FROM context_leases WHERE deadline<=?", (now,))
+            return list(
+                db.execute(
+                    """DELETE FROM context_sessions AS s
+                WHERE last_activity <= ? AND NOT EXISTS (
+                    SELECT 1 FROM context_leases AS l
+                    WHERE l.tenant_id=s.tenant_id AND l.session_id=s.session_id
+                ) RETURNING tenant_id,session_id""",
+                    (cutoff,),
+                )
+            )

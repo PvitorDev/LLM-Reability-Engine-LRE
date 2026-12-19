@@ -48,3 +48,7 @@ frameworl_security.md
 .ruff_cache/
 __pycache__/
 *.py[cod]
+validation-*.json
+validation-*.html
+!docs/evidence/validation-gemini-10k.json
+!docs/evidence/validation-context-quality.json

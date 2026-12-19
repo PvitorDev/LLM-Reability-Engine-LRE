@@ -11,13 +11,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
+from lre import __version__
 from lre.api.middleware import AdmissionMiddleware, BearerMiddleware, RequestSizeLimitMiddleware
 from lre.api.schemas import ApiGenerateRequest
 from lre.config.settings import LRESettings, get_settings
 from lre.core.engine import ReliabilityEngine
-from lre.core.exceptions import LREError
+from lre.core.exceptions import CircuitOpenError, LREError
 from lre.core.logging import configure_logging
 from lre.core.models import GenerateResponse
+from lre.observability import OpenTelemetryTracer, Tracer
+from lre.observability.operations import Operations
 from lre.providers import ProviderAdapter, create_providers
 
 logger = logging.getLogger(__name__)
@@ -26,16 +29,21 @@ logger = logging.getLogger(__name__)
 def create_app(
     settings: LRESettings | None = None,
     *,
+    tracer: Tracer | None = None,
     provider_factory: (Callable[[LRESettings], dict[str, ProviderAdapter]] | None) = None,
 ) -> FastAPI:
     configured = settings or get_settings()
+    if configured.otel_enabled and tracer is None:
+        tracer = OpenTelemetryTracer()
     providers_for_settings = provider_factory or create_providers
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         configure_logging(configured)
         providers = providers_for_settings(configured)
-        engine = ReliabilityEngine(providers)
+        engine = ReliabilityEngine(
+            providers, tracer=tracer, circuit_breaker=configured.circuit_breaker
+        )
         application.state.lre_settings = configured
         application.state.lre_engine = engine
         application.state.lre_request_semaphore = asyncio.Semaphore(
@@ -48,6 +56,7 @@ def create_app(
 
     application = FastAPI(
         title=configured.app_name,
+        version=__version__,
         debug=False,
         lifespan=lifespan,
     )
@@ -56,7 +65,7 @@ def create_app(
     async def handle_lre_error(_request: Request, exc: LREError) -> JSONResponse:
         logger.warning("api.request_failed error_type=%s", type(exc).__name__)
         return JSONResponse(
-            status_code=502,
+            status_code=503 if isinstance(exc, CircuitOpenError) else 502,
             content={"detail": "The generation request could not be completed."},
         )
 
@@ -148,7 +157,9 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    application.add_middleware(AdmissionMiddleware, settings=configured)
+    application.add_middleware(
+        AdmissionMiddleware, settings=configured, operations=Operations(tracer)
+    )
     application.add_middleware(
         RequestSizeLimitMiddleware,
         max_body_bytes=configured.max_request_bytes,

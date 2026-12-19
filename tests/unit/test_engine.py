@@ -904,3 +904,181 @@ async def test_cost_reconciliation_still_blocks_overreported_usage() -> None:
         )
     assert exc.value.code == "max_cost_usd"
     assert provider.calls == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_turn_failure_preserves_history(cancel: bool) -> None:
+    manager = ContextManager(len)
+    manager.create_session("t", "s")
+    original = Message(role=MessageRole.USER, content="history")
+    manager.append("t", "s", original)
+    provider = FakeProvider(
+        "test", error=ProviderUnavailableError("offline"), delay_seconds=1 if cancel else 0
+    )
+    engine = ReliabilityEngine({"test": provider}, context_manager=manager)
+    task = asyncio.create_task(
+        engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="question")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=1,
+        )
+    )
+    if cancel:
+        await asyncio.sleep(0)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else ProviderUnavailableError):
+        await task
+    assert manager.get_messages("t", "s") == (original,)
+
+
+async def test_turn_detects_concurrent_writer(tmp_path: Path) -> None:
+    from lre.core.exceptions import ContextPersistenceError
+
+    path = tmp_path / "turn.db"
+    manager = ContextManager(len, store=SQLiteContextStore(path))
+    other = ContextManager(len, store=SQLiteContextStore(path))
+    manager.create_session("t", "s")
+    external = Message(role=MessageRole.USER, content="other")
+
+    class Writer(FakeProvider):
+        async def generate(self, request: GenerateRequest) -> GenerateResponse:
+            assert other.get_messages("t", "s") == ()
+            other.append("t", "s", external)
+            return await super().generate(request)
+
+    engine = ReliabilityEngine({"test": Writer("test")}, context_manager=manager)
+    with pytest.raises(ContextPersistenceError, match="changed"):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="q")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=2,
+        )
+    assert manager.get_messages("t", "s") == (external,)
+
+
+async def test_shutdown_collects_errors_once_per_provider() -> None:
+    closed: list[str] = []
+
+    class Closing(FakeProvider):
+        async def aclose(self) -> None:
+            closed.append(self.name)
+            if self.name != "healthy":
+                raise RuntimeError(self.name)
+
+    first = Closing("first")
+    engine = ReliabilityEngine(
+        {"first": first, "alias": first, "healthy": Closing("healthy"), "last": Closing("last")}
+    )
+    with pytest.raises(ExceptionGroup) as error:
+        await engine.aclose()
+    assert closed == ["first", "healthy", "last"]
+    assert [str(exc) for exc in error.value.exceptions] == ["first", "last"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_estimated_routing_prices_each_candidate_once(stream: bool) -> None:
+    from lre.core.models import RoutingStrategy
+
+    counted = []
+
+    def count(request: GenerateRequest) -> int:
+        counted.append(request.model)
+        return 10000
+
+    providers = {
+        name: FakeProvider(name, usage=Usage(input_tokens=10000, output_tokens=10))
+        for name in ("a", "b")
+    }
+    router = ModelRouter(
+        [
+            _profile("a", "cheap-input", 0.1).model_copy(update={"output_cost_per_million": 2}),
+            _profile("b", "balanced", 0.5),
+        ]
+    )
+    engine = ReliabilityEngine(providers, router=router, input_token_counter=count)
+    request = GenerateRequest(
+        messages=[Message(role=MessageRole.USER, content="test")],
+        max_tokens=100,
+        routing_strategy=RoutingStrategy.ESTIMATED_COST,
+    )
+    if stream:
+        response = [event async for event in engine.generate_stream(request)][-1]
+    else:
+        response = await engine.generate(request)
+    assert response.provider == "a"
+    assert counted == ["cheap-input", "balanced"]
+    assert "0.0012" in response.routing_decision.reason
+    assert "test-v1" in response.routing_decision.reason
+    assert (await engine.generate(request.model_copy(update={"max_tokens": 5000}))).provider == "b"
+
+
+@pytest.mark.asyncio
+async def test_estimated_routing_skips_unaffordable_input() -> None:
+    from lre.core.models import RoutingStrategy
+
+    engine = ReliabilityEngine(
+        {
+            name: FakeProvider(name, usage=Usage(input_tokens=1, output_tokens=1))
+            for name in ("a", "b")
+        },
+        router=ModelRouter([_profile("a", "a", 0), _profile("b", "b", 1)]),
+        input_token_counter=lambda req: 100 if req.model == "a" else 1,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_total_tokens=100, max_cost_usd=0.001)),
+    )
+    result = await engine.generate(
+        GenerateRequest(
+            messages=[Message(role=MessageRole.USER, content="test")],
+            max_tokens=10,
+            routing_strategy=RoutingStrategy.ESTIMATED_COST,
+        )
+    )
+    assert result.provider == "b"
+
+
+@pytest.mark.asyncio
+async def test_estimated_routing_prefers_full_output_over_truncation() -> None:
+    from lre.core.models import RoutingStrategy
+
+    engine = ReliabilityEngine(
+        {name: FakeProvider(name) for name in ("a", "b")},
+        router=ModelRouter([_profile("a", "a", 0), _profile("b", "b", 1)]),
+        input_token_counter=lambda req: 99 if req.model == "a" else 1,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_total_tokens=100)),
+    )
+    result = await engine.generate(
+        GenerateRequest(
+            messages=[Message(role=MessageRole.USER, content="test")],
+            max_tokens=10,
+            routing_strategy=RoutingStrategy.ESTIMATED_COST,
+        )
+    )
+    assert result.provider == "b"
+
+
+@pytest.mark.asyncio
+async def test_estimated_routing_bypasses_open_circuit_without_fallback() -> None:
+    from lre.core.circuit import CircuitBreakerPolicy
+    from lre.core.models import RoutingStrategy
+
+    first = FakeProvider("a", error=ProviderUnavailableError("offline"))
+    engine = ReliabilityEngine(
+        {"a": first, "b": FakeProvider("b")},
+        router=ModelRouter([_profile("a", "a", 0), _profile("b", "b", 1)]),
+        circuit_breaker=CircuitBreakerPolicy(failure_threshold=1),
+        max_fallbacks=0,
+    )
+    request = GenerateRequest(
+        messages=[Message(role=MessageRole.USER, content="test")],
+        routing_strategy=RoutingStrategy.ESTIMATED_COST,
+    )
+    with pytest.raises(ProviderUnavailableError):
+        await engine.generate(request)
+    assert (await engine.generate(request)).provider == "b"
+    assert first.calls == 1

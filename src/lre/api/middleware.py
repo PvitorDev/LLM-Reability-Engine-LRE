@@ -6,6 +6,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lre.config.settings import LRESettings
+from lre.observability.operations import Operations
 
 
 class RequestSizeLimitMiddleware:
@@ -89,7 +90,8 @@ class BearerMiddleware:
 
 
 class AdmissionMiddleware:
-    def __init__(self, app: ASGIApp, *, settings: LRESettings) -> None:
+    def __init__(self, app: ASGIApp, *, settings: LRESettings, operations: Operations) -> None:
+        self.operations = operations
         self.app = app
         self.settings = settings
         self.waiting = 0
@@ -106,20 +108,36 @@ class AdmissionMiddleware:
         semaphore: asyncio.Semaphore = scope["app"].state.lre_request_semaphore
         busy = JSONResponse({"detail": "Generation capacity exceeded"}, status_code=503)
         if semaphore.locked() and self.waiting >= self.settings.max_queued_requests:
+            self.operations.emit("requests.rejected", reason="queue_full")
             await busy(scope, receive, send)
             return
         deadline = asyncio.get_running_loop().time() + self.settings.request_timeout_seconds
-        self.waiting += 1
+        queued = semaphore.locked()
+        started_wait = asyncio.get_running_loop().time()
+        if queued:
+            self.waiting += 1
+            self.operations.emit("queue.depth")
         try:
             async with asyncio.timeout(
                 min(self.settings.queue_timeout_seconds, self.settings.request_timeout_seconds)
             ):
                 await semaphore.acquire()
         except TimeoutError:
+            admitted = False
+        else:
+            admitted = True
+        finally:
+            if queued:
+                self.waiting -= 1
+                self.operations.emit("queue.depth", -1)
+                self.operations.emit(
+                    "queue.wait.duration", asyncio.get_running_loop().time() - started_wait
+                )
+
+        if not admitted:
+            self.operations.emit("requests.rejected", reason="queue_timeout")
             await busy(scope, receive, send)
             return
-        finally:
-            self.waiting -= 1
 
         started = False
 

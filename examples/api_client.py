@@ -2,8 +2,40 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Iterable
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+
+def read_stream(response: Iterable[bytes]) -> None:
+    completed = False
+    event = ""
+    data: list[str] = []
+    for raw in response:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:") and not event:
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip())
+        elif line:
+            raise ValueError("Invalid SSE field")
+        elif event or data:
+            payload = json.loads("\n".join(data))
+            if completed or not isinstance(payload, dict) or payload.get("event_type") != event:
+                raise ValueError("Invalid SSE sequence")
+            if event == "chunk" and isinstance(payload.get("content"), str) and payload["content"]:
+                print(payload["content"], end="", flush=True)
+            elif event == "completed" and isinstance(payload.get("usage"), dict):
+                completed = True
+            else:
+                raise ValueError("Unexpected event")
+            event = ""
+            data.clear()
+    if not completed or event or data:
+        raise ValueError("Incomplete SSE response")
 
 
 def main() -> int:
@@ -37,16 +69,11 @@ def main() -> int:
     try:
         with urlopen(request, timeout=60) as response:
             if args.stream:
-                for line in response:
-                    decoded = line.decode("utf-8").strip()
-                    if decoded.startswith("data: "):
-                        event = json.loads(decoded[6:])
-                        content = event.get("content")
-                        if isinstance(content, str):
-                            print(content, end="", flush=True)
-                        elif event.get("detail"):
-                            print("\nGeneration failed.", file=sys.stderr)
-                            return 1
+                try:
+                    read_stream(response)
+                except (ValueError, OSError, HTTPException):
+                    print("\nGeneration failed or incomplete.", file=sys.stderr)
+                    return 1
                 print()
             else:
                 print(response.read().decode("utf-8"))

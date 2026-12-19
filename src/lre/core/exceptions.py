@@ -38,6 +38,10 @@ class ProviderUnavailableError(ProviderError):
     pass
 
 
+class CircuitOpenError(ProviderUnavailableError):
+    pass
+
+
 class ProviderAuthenticationError(ProviderError):
     pass
 
@@ -90,4 +94,8 @@ class ExecutionInterruptedError(GuardrailViolationError):
 
 
 class ToolCallValidationError(GuardrailViolationError):
+    pass
+
+
+class SessionLimitError(ContextError):
     pass
