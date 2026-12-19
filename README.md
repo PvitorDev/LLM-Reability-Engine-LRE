@@ -171,7 +171,9 @@ a timeout/rate-limit error when only one candidate is attempted, or raise
 
 ## Standalone API
 
-After installing the `server` extra, start the local server:
+After installing the `server` extra, set the allowed model for each provider
+you intend to use (`LRE_OLLAMA_MODEL` or `LRE_OPENAI_MODEL`). For OpenAI also
+set the API key. Start the local server with the following command.
 
 ```powershell
 lre-server
@@ -225,12 +227,15 @@ real credentials out of source control.
 | `LRE_API_AUTH_TOKEN` | unset | Bearer token; required for non-loopback bind |
 | `LRE_CORS_ALLOWED_ORIGINS` | empty | Explicit HTTP(S) CORS origin allowlist |
 | `LRE_MAX_REQUEST_BYTES` | `1048576` | Maximum request body size (1 MiB) |
+| `LRE_MAX_QUEUED_REQUESTS` | `32` | Waiting requests per worker (0 disables waiting) |
+| `LRE_QUEUE_TIMEOUT_SECONDS` | `5` | Maximum admission wait |
+| `LRE_REQUEST_TIMEOUT_SECONDS` | `30` | Total HTTP generation deadline including admission |
 | `LRE_MAX_CONCURRENT_REQUESTS` | `16` | Maximum concurrent generation requests |
 | `LRE_OPENAI_API_KEY` | unset | OpenAI API credential |
 | `LRE_OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
-| `LRE_OPENAI_MODEL` | unset | Optional default OpenAI model |
+| `LRE_OPENAI_MODEL` | unset | Allowed model for standalone OpenAI requests |
 | `LRE_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL |
-| `LRE_OLLAMA_MODEL` | unset | Optional default Ollama model |
+| `LRE_OLLAMA_MODEL` | unset | Allowed model for standalone Ollama requests |
 | `LRE_PROVIDER_TIMEOUT_SECONDS` | `30` | Provider request timeout |
 | `LRE_PROVIDER_MAX_RESPONSE_BYTES` | `10485760` | Maximum provider response size (10 MiB) |
 
@@ -321,9 +326,20 @@ async def generate_with_limits(
     return await engine.generate(request, execution=guardrails.begin())
 ```
 
-Cost and token usage limits depend on usage reported by the provider; cost limits
-also require a matching configured model profile. The current provider contract
-does not provide a tokenizer-based pre-call input-token ceiling.
+The engine reserves input and output before each provider attempt. It reduces
+`max_tokens` to the remaining capacity and rejects calls with no room for output.
+Supply `ReliabilityEngine(..., input_token_counter=count)` where `count(request)`
+returns an integer for the selected model and complete prompt, including chat
+framing. Without a counter the token estimate uses UTF-8 content bytes plus three
+units per message. This heuristic can overestimate or underestimate actual use.
+
+A financial limit requires a counter and a router with priced profiles. Routed
+responses must match the selected provider and model. Set a profile's
+`response_aliases` only for equivalent names billed at exactly the same rates.
+The engine reconciles reported usage on completion. Missing usage fails a
+cost-limited call. Failed attempts retain their reservation for that execution.
+The estimates exclude unreported fees. A provider can exceed estimates or omit
+usage after streaming content, so enforce hard spending caps at the provider.
 
 ## Context and memory
 
@@ -366,6 +382,12 @@ assert window.integrity_verified and messages == window.messages
 
 For persistence, pass `store=SQLiteContextStore("context.sqlite3")` when creating
 the manager; that database contains conversation data.
+
+Current request messages take priority over stored noncritical history. If they
+cannot fit together with critical messages, generation fails before the provider
+call. SQLite serializes each session mutation with BEGIN IMMEDIATE. Calls to the
+provider occur outside the database transaction. Separate workers may still
+interleave whole turns. Serialize turns per session in the host if order matters.
 
 Persistent context contains conversation data. Choose its storage location and
 access controls accordingly. The context manager logs discard decisions and
@@ -434,7 +456,9 @@ docker compose up --build
 
 The token file must exist before Compose starts. Do not commit it. The optional
 OpenAI credential can be supplied through `LRE_OPENAI_API_KEY`; Ollama use requires
-an Ollama service reachable from the container. See [`.env.example`](.env.example)
+an Ollama service reachable from the container. Container localhost refers to
+the container itself. For an external Ollama deployment configure
+`LRE_OLLAMA_BASE_URL` with its trusted HTTPS endpoint and set `LRE_OLLAMA_MODEL`. See [`.env.example`](.env.example)
 for the Compose variables.
 
 ## Development and validation

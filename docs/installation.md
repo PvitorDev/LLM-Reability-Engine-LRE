@@ -21,6 +21,7 @@ Install the optional server dependencies and the package:
 
 ```powershell
 python -m pip install ".[server]"
+$env:LRE_OLLAMA_MODEL = "your-configured-model"
 lre-server
 ```
 
@@ -31,7 +32,7 @@ The server binds to `127.0.0.1:8000` by default. Configuration is loaded from
 ## Development
 
 ```powershell
-python -m pip install -e ".[dev,server]"
+python -m pip install -e ".[dev,server,observability]"
 pytest
 ruff check
 mypy src
