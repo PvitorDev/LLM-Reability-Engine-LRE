@@ -19,7 +19,7 @@ class CostLedger:
         model: str,
         profile: ModelProfile | None = None,
     ) -> UsageCostRecord:
-        if profile is not None and (profile.provider, profile.model) != (provider, model):
+        if profile is not None and not profile.matches_response(provider, model):
             raise ValueError("pricing profile must match the reported provider and model")
 
         pricing_version: str | None = None

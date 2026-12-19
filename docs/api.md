@@ -5,6 +5,13 @@ default; interactive API documentation is available at `/docs`.
 
 ## Authentication and server configuration
 
+Set `LRE_OLLAMA_MODEL` or `LRE_OPENAI_MODEL` on the server before using
+that provider. Each built-in provider accepts only its configured model.
+The client must supply `provider` and may omit `model`. The routing fields
+`routing_strategy`, `complexity` and `required_capabilities` are SDK-only.
+When a token is set, authentication precedes body validation and also covers
+`/docs`, `/redoc` and `/openapi.json`. CORS preflight remains available.
+
 Providers, provider URLs, and provider credentials are configured only on the
 server. Requests may select a configured provider and model, but cannot provide
 provider endpoints, API keys, or other provider configuration.
@@ -64,7 +71,7 @@ Invoke-RestMethod `
 ## Streaming
 
 `POST /generate/stream` returns Server-Sent Events (`text/event-stream`). `chunk`
-events carry content; `completed` events carry usage and routing metadata. A
+events carry content and `completed` events carry reported usage. A
 sanitized `error` event is sent if generation fails after the stream has started.
 Disconnecting the client cancels the stream and closes provider resources.
 
@@ -87,4 +94,7 @@ environment. Do not pass credentials as command-line arguments.
 - `413`: request body exceeds the configured limit.
 - `422`: invalid request; submitted content is not echoed.
 - `502`: provider or guardrail request could not be completed.
+- `503` when the waiting queue is full or the queue deadline expires.
+- `504` when the overall HTTP generation deadline expires before headers.
+  A timeout after streaming starts is reported as an SSE error.
 - `500`: unexpected internal error; internal details are not returned.

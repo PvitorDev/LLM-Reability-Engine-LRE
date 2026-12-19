@@ -584,6 +584,7 @@ async def test_engine_enforces_cost_limit_using_routed_profile() -> None:
     engine = ReliabilityEngine(
         {"test": provider},
         router=router,
+        input_token_counter=lambda request: 10,
         guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=1)),
     )
 
@@ -595,7 +596,7 @@ async def test_engine_enforces_cost_limit_using_routed_profile() -> None:
         )
 
     assert error.value.code == "max_cost_usd"
-    assert provider.calls == 1
+    assert provider.calls == 0
 
 
 @pytest.mark.asyncio
@@ -720,3 +721,186 @@ async def test_engine_can_use_explicitly_persistent_session_context(tmp_path: Pa
         message.content
         for message in restarted_manager.get_messages("tenant", "chat")
     ] == ["persist me", "Generated"]
+
+
+async def test_current_turn_must_fit_before_generation() -> None:
+    manager = ContextManager(lambda ms: sum(len(m.content) for m in ms))
+    manager.create_session("t", "s")
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine({"test": provider}, context_manager=manager)
+    with pytest.raises(ContextBudgetExceededError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="abc")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=2,
+        )
+    assert provider.calls == 0
+    assert not manager.get_messages("t", "s")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_wrong_identity_rejected_before_pricing(stream: bool) -> None:
+    from lre.core.exceptions import ProviderResponseError
+
+    provider = FakeProvider("other", usage=Usage(input_tokens=1, output_tokens=1))
+    engine = ReliabilityEngine({"test": provider}, router=ModelRouter([_profile("test", "m", 1)]))
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    with pytest.raises(ProviderResponseError):
+        if stream:
+            async for _ in engine.generate_stream(request):
+                pytest.fail("Unverified chunk")
+        else:
+            await engine.generate(request)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_budget_before_provider(stream: bool) -> None:
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine(
+        {"test": provider},
+        router=ModelRouter([_profile("test", "m", 1_000_000)]),
+        input_token_counter=lambda request: 3,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=2)),
+    )
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    with pytest.raises(GuardrailViolationError, match="cost"):
+        if stream:
+            async for _ in engine.generate_stream(request):
+                pytest.fail("Budget exceeded")
+        else:
+            await engine.generate(request)
+    assert provider.calls == 0
+
+
+async def test_reserve_input_and_reconcile_usage() -> None:
+    provider = FakeProvider("test", usage=Usage(input_tokens=3, output_tokens=1))
+    engine = ReliabilityEngine({"test": provider}, input_token_counter=lambda request: 3)
+    execution = ExecutionGuardrails(GuardrailPolicy(max_total_tokens=6)).begin()
+    await engine.generate(
+        GenerateRequest(provider="test", messages=[Message(role=MessageRole.USER, content="a")]),
+        execution=execution,
+    )
+    assert provider.last_request and provider.last_request.max_tokens == 3
+    assert execution.total_tokens == 4
+    with pytest.raises(GuardrailViolationError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="b")]
+            ),
+            execution=execution,
+        )
+    assert provider.calls == 1
+
+
+async def test_session_wait_counts_towards_timeout() -> None:
+    manager = ContextManager(len)
+    manager.create_session("t", "s")
+    engine = ReliabilityEngine(
+        {"test": FakeProvider("test")},
+        context_manager=manager,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(timeout_seconds=0.02)),
+    )
+    lock = asyncio.Lock()
+    engine._context_locks["t", "s"] = lock
+    await lock.acquire()
+    asyncio.get_running_loop().call_later(0.15, lock.release)
+    with pytest.raises(ExecutionTimeoutError):
+        await engine.generate(
+            GenerateRequest(
+                provider="test", messages=[Message(role=MessageRole.USER, content="x")]
+            ),
+            tenant_id="t",
+            session_id="s",
+            context_max_tokens=10,
+        )
+
+
+async def test_routed_stream_success_span() -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from lre.observability import OpenTelemetryTracer
+
+    exporter = InMemorySpanExporter()
+    tracing = TracerProvider()
+    tracing.add_span_processor(SimpleSpanProcessor(exporter))
+    engine = ReliabilityEngine(
+        {"test": FakeProvider("test")},
+        router=ModelRouter([_profile("test", "m", 1)]),
+        tracer=OpenTelemetryTracer(tracer_provider=tracing),
+    )
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    assert [ev.event_type async for ev in engine.generate_stream(request)] == ["chunk", "completed"]
+    spans = [s for s in exporter.get_finished_spans() if s.name == "lre.provider.generate_stream"]
+    assert len(spans) == 1 and "error.type" not in spans[0].attributes
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_model_alias_requires_explicit_pricing_equivalence(stream: bool) -> None:
+    from lre.core.exceptions import ProviderResponseError
+
+    class VersionedProvider(FakeProvider):
+        async def generate(self, request: GenerateRequest) -> GenerateResponse:
+            return await super().generate(request.model_copy(update={"model": "v1"}))
+
+        async def generate_stream(
+            self, request: GenerateRequest
+        ) -> AsyncGenerator[GenerateStreamEvent]:
+            async for event in super().generate_stream(request.model_copy(update={"model": "v1"})):
+                yield event
+
+    profile = _profile("test", "latest", 1)
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    provider = VersionedProvider("test", usage=Usage(input_tokens=1, output_tokens=1))
+
+    async def run(p: ModelProfile) -> None:
+        engine = ReliabilityEngine({"test": provider}, router=ModelRouter([p]))
+        if stream:
+            assert [ev.event_type async for ev in engine.generate_stream(request)] == [
+                "chunk",
+                "completed",
+            ]
+        else:
+            assert (await engine.generate(request)).model == "v1"
+
+    with pytest.raises(ProviderResponseError):
+        await run(profile)
+    await run(
+        ModelProfile(**profile.model_dump(exclude={"response_aliases"}), response_aliases={"v1"})
+    )
+
+
+async def test_cost_reservation_caps_output_and_rejects_missing_usage() -> None:
+    provider = FakeProvider("test")
+    engine = ReliabilityEngine(
+        {"test": provider},
+        router=ModelRouter([_profile("test", "m", 1_000_000)]),
+        input_token_counter=lambda request: 2,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=5)),
+    )
+    with pytest.raises(GuardrailViolationError) as exc:
+        await engine.generate(
+            GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+        )
+    assert exc.value.code == "usage_unavailable"
+    assert provider.last_request and provider.last_request.max_tokens == 3
+
+
+async def test_cost_reconciliation_still_blocks_overreported_usage() -> None:
+    provider = FakeProvider("test", usage=Usage(input_tokens=5, output_tokens=1))
+    engine = ReliabilityEngine(
+        {"test": provider},
+        router=ModelRouter([_profile("test", "m", 1_000_000)]),
+        input_token_counter=lambda request: 1,
+        guardrails=ExecutionGuardrails(GuardrailPolicy(max_cost_usd=5)),
+    )
+    with pytest.raises(GuardrailViolationError) as exc:
+        await engine.generate(
+            GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+        )
+    assert exc.value.code == "max_cost_usd"
+    assert provider.calls == 1

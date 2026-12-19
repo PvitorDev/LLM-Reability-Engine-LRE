@@ -6,10 +6,12 @@ import logging
 import weakref
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import aclosing
+from decimal import Decimal
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from lre.core.exceptions import (
     ExecutionTimeoutError,
+    GuardrailConfigurationError,
     ModelRoutingError,
     ProviderError,
     ProviderFallbackError,
@@ -30,6 +32,7 @@ from lre.core.models import (
 from lre.guardrails import ExecutionGuardrails, GuardrailExecution
 from lre.observability import NullTracer, Tracer
 from lre.providers.base import ProviderAdapter
+from lre.routing.models import ModelProfile
 from lre.routing.router import ModelRouter
 
 if TYPE_CHECKING:
@@ -49,6 +52,7 @@ class ReliabilityEngine:
         max_fallbacks: int = 1,
         guardrails: ExecutionGuardrails | None = None,
         context_manager: ContextManager | None = None,
+        input_token_counter: Callable[[GenerateRequest], int] | None = None,
         tracer: Tracer | None = None,
         include_content_in_traces: bool = False,
     ) -> None:
@@ -56,6 +60,7 @@ class ReliabilityEngine:
             raise ValueError("max_fallbacks must be non-negative")
         self._providers = dict(providers or {})
         self._router = router
+        self._input_token_counter = input_token_counter
         self._max_fallbacks = max_fallbacks
         self._guardrails = guardrails or ExecutionGuardrails()
         self._context_manager = context_manager
@@ -65,6 +70,17 @@ class ReliabilityEngine:
             tuple[str, str],
             asyncio.Lock,
         ] = weakref.WeakValueDictionary()
+
+    def _reserve(
+        self, execution: GuardrailExecution, request: GenerateRequest, profile: ModelProfile | None
+    ) -> tuple[GenerateRequest, tuple[int, Decimal]]:
+        if self._input_token_counter is None:
+            if execution.policy.max_cost_usd is not None:
+                raise GuardrailConfigurationError("Cost limits require input_token_counter")
+            inputs = sum(len(m.content.encode("utf-8")) + 3 for m in request.messages)
+        else:
+            inputs = self._input_token_counter(request)
+        return execution.reserve_call(request, profile, inputs)
 
     async def generate_stream(
         self,
@@ -94,16 +110,16 @@ class ReliabilityEngine:
                         else:
                             provider_name = guarded_request.provider
                             if provider_name is None:
-                                raise ProviderUnavailableError(
-                                    "A provider must be selected"
-                                )
+                                raise ProviderUnavailableError("A provider must be selected")
                             provider = self._providers.get(provider_name)
                             if provider is None:
                                 raise ProviderUnavailableError(
                                     f"Provider '{provider_name}' is not configured"
                                 )
                             active_execution.require_cost_tracking(None)
-                            active_execution.before_provider_call()
+                            guarded_request, reservation = self._reserve(
+                                active_execution, guarded_request, None
+                            )
                             completed = False
                             events = self._call_provider_stream(
                                 provider,
@@ -116,7 +132,9 @@ class ReliabilityEngine:
                                             raise ProviderResponseError(
                                                 "Provider stream completed without usage metadata"
                                             )
-                                        active_execution.record_usage(event.usage, None)
+                                        active_execution.record_usage(
+                                            event.usage, None, reservation
+                                        )
                                         completed = True
                                     yield event
                             if not completed:
@@ -187,13 +205,20 @@ class ReliabilityEngine:
 
         key = (tenant_id, session_id)
         context_lock = self._context_locks.setdefault(key, asyncio.Lock())
-        async with context_lock:
-            return await self._generate(
-                request,
-                execution=execution,
-                context_key=key,
-                context_max_tokens=context_max_tokens,
-            )
+        active = execution or self._guardrails.begin()
+        timeout = asyncio.timeout(active.policy.timeout_seconds)
+        try:
+            async with timeout, context_lock:
+                return await self._generate(
+                    request,
+                    execution=active,
+                    context_key=key,
+                    context_max_tokens=context_max_tokens,
+                )
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            active.block("timeout", "Session execution timed out", error_type=ExecutionTimeoutError)
 
     async def _generate(
         self,
@@ -235,9 +260,11 @@ class ReliabilityEngine:
                             )
 
                         active_execution.require_cost_tracking(None)
-                        active_execution.before_provider_call()
+                        guarded_request, reservation = self._reserve(
+                            active_execution, guarded_request, None
+                        )
                         response = await self._call_provider(provider, guarded_request)
-                        active_execution.record_usage(response.usage, None)
+                        active_execution.record_usage(response.usage, None, reservation)
 
                     if context_key is not None and response.content:
                         await self._append_response(context_key, response.content)
@@ -279,7 +306,7 @@ class ReliabilityEngine:
                 tuple(request.messages),
                 max_tokens=max_tokens,
             )
-        return request.model_copy(update={"messages": list(window.messages)})
+        return GenerateRequest.model_validate({**request.model_dump(), "messages": window.messages})
 
     async def _append_response(
         self,
@@ -343,7 +370,7 @@ class ReliabilityEngine:
             )
             try:
                 execution.require_cost_tracking(profile)
-                execution.before_provider_call()
+                routed_request, reservation = self._reserve(execution, routed_request, profile)
                 response = await self._call_provider(
                     provider,
                     routed_request,
@@ -371,7 +398,9 @@ class ReliabilityEngine:
                 )
                 continue
 
-            execution.record_usage(response.usage, profile)
+            if not profile.matches_response(response.provider, response.model):
+                raise ProviderResponseError("Response identity differs from routed profile")
+            execution.record_usage(response.usage, profile, reservation)
             attempts.append(
                 RoutingAttempt(
                     provider=profile.provider,
@@ -420,7 +449,7 @@ class ReliabilityEngine:
             received_content = False
             try:
                 execution.require_cost_tracking(profile)
-                execution.before_provider_call()
+                routed_request, reservation = self._reserve(execution, routed_request, profile)
                 events = self._call_provider_stream(
                     provider,
                     routed_request,
@@ -428,6 +457,10 @@ class ReliabilityEngine:
                 )
                 async with aclosing(events):
                     async for event in events:
+                        if not profile.matches_response(event.provider, event.model):
+                            raise ProviderResponseError(
+                                "Stream identity differs from routed profile"
+                            )
                         if event.event_type == "chunk":
                             received_content = True
                             yield event
@@ -436,7 +469,7 @@ class ReliabilityEngine:
                             raise ProviderResponseError(
                                 "Provider stream completed without usage metadata"
                             )
-                        execution.record_usage(event.usage, profile)
+                        execution.record_usage(event.usage, profile, reservation)
                         attempts.append(
                             RoutingAttempt(
                                 provider=profile.provider,
@@ -453,9 +486,7 @@ class ReliabilityEngine:
                         )
                         yield event.model_copy(update={"routing_decision": decision})
                         return
-                raise ProviderResponseError(
-                    "Provider stream ended without a completion event"
-                )
+                raise ProviderResponseError("Provider stream ended without a completion event")
             except (
                 ProviderUnavailableError,
                 ProviderTimeoutError,
@@ -527,17 +558,19 @@ class ReliabilityEngine:
                 [message.model_dump(mode="json") for message in request.messages],
                 separators=(",", ":"),
             )
-        response_parts: list[str] | None = (
-            [] if self._include_content_in_traces else None
-        )
+        response_parts: list[str] | None = [] if self._include_content_in_traces else None
         with self._tracer.start_span(
             "lre.provider.generate_stream",
             attributes,
         ) as span:
             try:
+                terminal: GenerateStreamEvent | None = None
                 events = provider.generate_stream(request)
                 async with aclosing(events):
                     async for event in events:
+                        if event.event_type == "completed":
+                            terminal = event
+                            break
                         if response_parts is not None and event.content is not None:
                             response_parts.append(event.content)
                         yield event
@@ -546,6 +579,9 @@ class ReliabilityEngine:
             except Exception as exc:
                 span.set_error(type(exc).__name__)
                 raise
+
+        if terminal is not None:
+            yield terminal
 
     async def aclose(self) -> None:
         closed: set[int] = set()

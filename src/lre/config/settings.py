@@ -35,6 +35,9 @@ class LRESettings(BaseSettings):
     api_auth_token: SecretStr | None = None
     cors_allowed_origins: tuple[str, ...] = ()
     max_request_bytes: int = Field(default=1_048_576, gt=0)
+    queue_timeout_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
+    request_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    max_queued_requests: int = Field(default=32, ge=0)
     max_concurrent_requests: int = Field(default=16, gt=0)
     openai_api_key: SecretStr | None = None
     openai_base_url: str = "https://api.openai.com/v1"

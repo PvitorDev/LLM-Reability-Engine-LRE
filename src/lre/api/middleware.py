@@ -1,6 +1,11 @@
+import asyncio
+import secrets
+
 from fastapi import HTTPException
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from lre.config.settings import LRESettings
 
 
 class RequestSizeLimitMiddleware:
@@ -14,9 +19,7 @@ class RequestSizeLimitMiddleware:
             return
 
         content_lengths = [
-            value
-            for name, value in scope["headers"]
-            if name.lower() == b"content-length"
+            value for name, value in scope["headers"] if name.lower() == b"content-length"
         ]
         if len(content_lengths) > 1:
             await self._reject(scope, receive, send, 400, "Invalid Content-Length")
@@ -60,3 +63,91 @@ class RequestSizeLimitMiddleware:
             content={"detail": detail},
         )
         await response(scope, receive, send)
+
+
+class BearerMiddleware:
+    def __init__(self, app: ASGIApp, *, token: str) -> None:
+        self.app = app
+        self.expected = token.encode("utf-8")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            headers = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+            scheme, _, value = (headers[0] if len(headers) == 1 else b"").partition(b" ")
+            if (
+                scheme.lower() != b"bearer"
+                or not value
+                or not secrets.compare_digest(value, self.expected)
+            ):
+                await JSONResponse(
+                    {"detail": "Authentication required"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class AdmissionMiddleware:
+    def __init__(self, app: ASGIApp, *, settings: LRESettings) -> None:
+        self.app = app
+        self.settings = settings
+        self.waiting = 0
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"].removeprefix(scope.get("root_path", "")).rstrip("/")
+            not in {"/generate", "/generate/stream"}
+        ):
+            await self.app(scope, receive, send)
+            return
+        semaphore: asyncio.Semaphore = scope["app"].state.lre_request_semaphore
+        busy = JSONResponse({"detail": "Generation capacity exceeded"}, status_code=503)
+        if semaphore.locked() and self.waiting >= self.settings.max_queued_requests:
+            await busy(scope, receive, send)
+            return
+        deadline = asyncio.get_running_loop().time() + self.settings.request_timeout_seconds
+        self.waiting += 1
+        try:
+            async with asyncio.timeout(
+                min(self.settings.queue_timeout_seconds, self.settings.request_timeout_seconds)
+            ):
+                await semaphore.acquire()
+        except TimeoutError:
+            await busy(scope, receive, send)
+            return
+        finally:
+            self.waiting -= 1
+
+        started = False
+
+        async def track(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        timer = asyncio.timeout_at(deadline)
+        try:
+            async with timer:
+                await self.app(scope, receive, track)
+        except TimeoutError:
+            if not timer.expired():
+                raise
+            if not started:
+                await JSONResponse({"detail": "Request timed out"}, status_code=504)(
+                    scope, receive, send
+                )
+            elif scope["path"].endswith("/stream"):
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b'event: error\ndata: {"detail":"Request timed out"}\n\n',
+                    }
+                )
+            else:
+                raise
+        finally:
+            semaphore.release()

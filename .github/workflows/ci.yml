@@ -107,3 +107,17 @@ jobs:
           python -m venv "$RUNNER_TEMP/lre-server"
           "$RUNNER_TEMP/lre-server/bin/python" -m pip install "${wheel}[server]"
           "$RUNNER_TEMP/lre-server/bin/python" -c 'import fastapi; from lre.api.app import app; print(f"server extra import passed: {app.title}")'
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify authenticated health check
+        shell: bash
+        run: |
+          export LRE_API_AUTH_TOKEN_FILE="$RUNNER_TEMP/lre-test-token"
+          openssl rand -hex 32 > "$LRE_API_AUTH_TOKEN_FILE"
+          chmod 0444 "$LRE_API_AUTH_TOKEN_FILE"
+          docker compose config --quiet
+          docker compose up --build --wait --wait-timeout 90

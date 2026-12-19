@@ -3,17 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
-from lre.api.middleware import RequestSizeLimitMiddleware
+from lre.api.middleware import AdmissionMiddleware, BearerMiddleware, RequestSizeLimitMiddleware
 from lre.api.schemas import ApiGenerateRequest
 from lre.config.settings import LRESettings, get_settings
 from lre.core.engine import ReliabilityEngine
@@ -28,9 +26,7 @@ logger = logging.getLogger(__name__)
 def create_app(
     settings: LRESettings | None = None,
     *,
-    provider_factory: (
-        Callable[[LRESettings], dict[str, ProviderAdapter]] | None
-    ) = None,
+    provider_factory: (Callable[[LRESettings], dict[str, ProviderAdapter]] | None) = None,
 ) -> FastAPI:
     configured = settings or get_settings()
     providers_for_settings = provider_factory or create_providers
@@ -89,10 +85,8 @@ def create_app(
     @application.get("/health")
     async def health(
         request: Request,
-        authorization: Annotated[str | None, Header()] = None,
     ) -> dict[str, str]:
         settings_for_health = _settings_for_request(request)
-        _authenticate(authorization, settings_for_health)
         return {
             "status": "ok",
             "app_name": settings_for_health.app_name,
@@ -103,14 +97,10 @@ def create_app(
     async def generate(
         body: ApiGenerateRequest,
         request: Request,
-        authorization: Annotated[str | None, Header()] = None,
     ) -> GenerateResponse:
         settings_for_generation = _settings_for_request(request)
-        _authenticate(authorization, settings_for_generation)
         engine = _engine_for_request(request)
-        semaphore = _semaphore_for_request(request)
-        async with semaphore:
-            return await engine.generate(body)
+        return await engine.generate(body.resolve(settings_for_generation))
 
     @application.post(
         "/generate/stream",
@@ -129,36 +119,28 @@ def create_app(
     async def generate_stream(
         body: ApiGenerateRequest,
         request: Request,
-        authorization: Annotated[str | None, Header()] = None,
     ) -> StreamingResponse:
         settings_for_streaming = _settings_for_request(request)
-        _authenticate(authorization, settings_for_streaming)
         engine = _engine_for_request(request)
-        semaphore = _semaphore_for_request(request)
+
+        resolved = body.resolve(settings_for_streaming)
 
         async def events() -> AsyncIterator[str]:
-            async with semaphore:
-                try:
-                    async for event in engine.generate_stream(body):
-                        yield (
-                            f"event: {event.event_type}\n"
-                            f"data: {event.model_dump_json(exclude_none=True)}\n\n"
-                        )
-                except LREError as exc:
-                    logger.warning(
-                        "api.stream_failed error_type=%s",
-                        type(exc).__name__,
-                    )
+            try:
+                async for event in engine.generate_stream(resolved):
                     yield (
-                        "event: error\n"
-                        f'data: {json.dumps({"detail": "Generation failed"})}\n\n'
+                        f"event: {event.event_type}\n"
+                        f"data: {event.model_dump_json(exclude_none=True)}\n\n"
                     )
-                except Exception as exc:
-                    logger.error("api.stream_failed error_type=%s", type(exc).__name__)
-                    yield (
-                        "event: error\n"
-                        f'data: {json.dumps({"detail": "Generation failed"})}\n\n'
-                    )
+            except LREError as exc:
+                logger.warning(
+                    "api.stream_failed error_type=%s",
+                    type(exc).__name__,
+                )
+                yield (f"event: error\ndata: {json.dumps({'detail': 'Generation failed'})}\n\n")
+            except Exception as exc:
+                logger.error("api.stream_failed error_type=%s", type(exc).__name__)
+                yield (f"event: error\ndata: {json.dumps({'detail': 'Generation failed'})}\n\n")
 
         return StreamingResponse(
             events(),
@@ -166,10 +148,15 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    application.add_middleware(AdmissionMiddleware, settings=configured)
     application.add_middleware(
         RequestSizeLimitMiddleware,
         max_body_bytes=configured.max_request_bytes,
     )
+    if configured.api_auth_token is not None:
+        application.add_middleware(
+            BearerMiddleware, token=configured.api_auth_token.get_secret_value()
+        )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(configured.cors_allowed_origins),
@@ -194,36 +181,6 @@ def _engine_for_request(request: Request) -> ReliabilityEngine:
     if not isinstance(engine, ReliabilityEngine):
         raise HTTPException(status_code=503, detail="Service unavailable")
     return engine
-
-
-def _semaphore_for_request(request: Request) -> asyncio.Semaphore:
-    semaphore = getattr(request.app.state, "lre_request_semaphore", None)
-    if not isinstance(semaphore, asyncio.Semaphore):
-        raise HTTPException(status_code=503, detail="Service unavailable")
-    return semaphore
-
-
-def _authenticate(
-    authorization: str | None,
-    settings: LRESettings,
-) -> None:
-    configured_token = settings.api_auth_token
-    if configured_token is None:
-        return
-    scheme, separator, supplied_token = (authorization or "").partition(" ")
-    if (
-        not separator
-        or scheme.lower() != "bearer"
-        or not secrets.compare_digest(
-            supplied_token,
-            configured_token.get_secret_value(),
-        )
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
 
 
 app = create_app()

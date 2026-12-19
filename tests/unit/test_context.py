@@ -475,3 +475,39 @@ def test_unknown_sessions_and_invalid_token_counts_are_reported() -> None:
     )
     with pytest.raises(ValueError, match="non-negative integer"):
         invalid_manager.compact("tenant", "session", max_tokens=8)
+
+
+def test_sqlite_concurrent_managers_preserve_updates(tmp_path: Path) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    class SlowStore(SQLiteContextStore):
+        def load_session(self, tenant_id: str, session_id: str) -> str | None:
+            state = super().load_session(tenant_id, session_id)
+            time.sleep(0.05)
+            return state
+
+    managers = [
+        ContextManager(_count_characters, store=SlowStore(tmp_path / "shared.db")) for _ in range(2)
+    ]
+    managers[0].create_session("t", "s")
+    start = Barrier(2)
+
+    def append(index: int) -> None:
+        start.wait(timeout=5)
+        managers[index].append("t", "s", _message(MessageRole.USER, str(index)))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(append, range(2)))
+    assert {m.content for m in managers[0].get_messages("t", "s")} == {"0", "1"}
+
+
+def test_current_turn_outweighs_old_high_priority_history() -> None:
+    manager = ContextManager(_count_characters, retention_policy=RetentionPolicy(max_messages=2))
+    manager.create_session("t", "s")
+    manager.append("t", "s", _message(MessageRole.USER, "old"), priority=100)
+    turn = (_message(MessageRole.USER, "a"), _message(MessageRole.USER, "b"))
+    window = manager.append_and_compact("t", "s", turn, max_tokens=2)
+    assert window.messages == turn
+    assert manager.get_messages("t", "s") == turn
