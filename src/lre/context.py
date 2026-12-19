@@ -4,9 +4,11 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from bisect import bisect_left
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import RLock
 from typing import Literal
 from uuid import uuid4
 
@@ -68,28 +70,45 @@ class RetentionPolicy:
             raise ValueError("max_age_seconds must be a positive finite number or None")
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingTurn:
+    window: ContextWindow
+    revision: str
+    records: list[_StoredMessage]
+    manifest: dict[str, str]
+    omitted: list[tuple[_StoredMessage, str]]
+
+
 class ContextManager:
     def __init__(
         self,
         token_counter: TokenCounter,
         *,
+        additive_tokens: bool = False,
         retention_policy: RetentionPolicy | None = None,
         store: ContextStore | None = None,
     ) -> None:
         self._token_counter = token_counter
+        self._additive_tokens = additive_tokens
         self._sessions: dict[tuple[str, str], list[_StoredMessage]] = {}
         self._critical_manifests: dict[tuple[str, str], dict[str, str]] = {}
         self._retention_policy = retention_policy or RetentionPolicy()
         self._store = store
+        self._lock = RLock()
+        self._revisions: dict[tuple[str, str], str] = {}
 
     @property
     def uses_persistent_store(self) -> bool:
         return self._store is not None
 
-    def _transaction(self) -> AbstractContextManager[None]:
-        if isinstance(self._store, SQLiteContextStore):
-            return self._store.transaction()
-        return nullcontext()
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self._lock:
+            if isinstance(self._store, SQLiteContextStore):
+                with self._store.transaction():
+                    yield
+            else:
+                yield
 
     def create_session(self, tenant_id: str, session_id: str) -> None:
         with self._transaction():
@@ -108,6 +127,7 @@ class ContextManager:
             self._require_session(tenant_id, session_id)
             if self._store is not None:
                 self._store.delete_session(*key)
+            del self._revisions[key]
             del self._sessions[key]
             del self._critical_manifests[key]
 
@@ -163,74 +183,90 @@ class ContextManager:
         max_tokens: int,
     ) -> ContextWindow:
         with self._transaction():
+            turn = self._prepare_turn(tenant_id, session_id, messages, max_tokens=max_tokens)
+            self._save_turn(turn, None)
+            return turn.window
+
+    def _prepare_turn(
+        self, tenant_id: str, session_id: str, messages: tuple[Message, ...], *, max_tokens: int
+    ) -> _PendingTurn:
+        with self._lock:
             key = self._session_key(tenant_id, session_id)
             records = self._require_session(tenant_id, session_id)
             self._validate_max_tokens(max_tokens)
-            original_records = tuple(records)
             original_manifest = dict(self._manifest_for(key))
-            try:
-                self._verify_records(records, original_manifest)
-                candidate_records = list(records)
-                candidate_manifest = dict(original_manifest)
-                for message in messages:
-                    candidate_records.append(
-                        self._new_record(
-                            message,
-                            priority=0,
-                            critical=message.role is MessageRole.SYSTEM,
-                            manifest=candidate_manifest,
-                        )
+            revision = self._revisions[key]
+            self._verify_records(records, original_manifest)
+            candidate_records = list(records)
+            candidate_manifest = dict(original_manifest)
+            for message in messages:
+                candidate_records.append(
+                    self._new_record(
+                        message,
+                        priority=0,
+                        critical=message.role is MessageRole.SYSTEM,
+                        manifest=candidate_manifest,
                     )
+                )
 
-                required = frozenset(r.message_id for r in candidate_records[len(records) :])
-                retained_records, retention_discards = self._apply_retention(
-                    candidate_records,
-                    candidate_manifest,
-                    required,
-                )
-                selected_records, selected_tokens = self._select_records(
-                    retained_records,
-                    candidate_manifest,
-                    max_tokens,
-                    required,
-                )
-                self._verify_records(records, original_manifest)
-                selected_ids = {record.message_id for record in selected_records}
-                retention_reasons = {
-                    record.message_id: reason for record, reason in retention_discards
-                }
-                omitted_records = [
-                    (record, retention_reasons.get(record.message_id, "token_budget"))
-                    for record in candidate_records
-                    if record.message_id not in selected_ids
-                ]
-                window = ContextWindow(
-                    tenant_id=tenant_id,
-                    session_id=session_id,
-                    messages=tuple(self._decode(record) for record in selected_records),
-                    token_count=selected_tokens,
-                    omitted_message_ids=tuple(record.message_id for record, _ in omitted_records),
-                    integrity_verified=True,
-                )
-                self._persist(key, selected_records, candidate_manifest)
-            except (
-                ContextBudgetExceededError,
-                ContextPersistenceError,
-                MemoryIntegrityError,
-            ):
-                self._sessions[key] = list(original_records)
-                self._critical_manifests[key] = original_manifest
-                raise
+            required = frozenset(r.message_id for r in candidate_records[len(records) :])
+            retained_records, retention_discards = self._apply_retention(
+                candidate_records,
+                candidate_manifest,
+                required,
+            )
+            selected_records, selected_tokens = self._select_records(
+                retained_records,
+                candidate_manifest,
+                max_tokens,
+                required,
+            )
+            self._verify_records(records, original_manifest)
+            selected_ids = {record.message_id for record in selected_records}
+            retention_reasons = {record.message_id: reason for record, reason in retention_discards}
+            omitted_records = [
+                (record, retention_reasons.get(record.message_id, "token_budget"))
+                for record in candidate_records
+                if record.message_id not in selected_ids
+            ]
+            window = ContextWindow(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                messages=tuple(self._decode(record) for record in selected_records),
+                token_count=selected_tokens,
+                omitted_message_ids=tuple(record.message_id for record, _ in omitted_records),
+                integrity_verified=True,
+            )
+            return _PendingTurn(
+                window, revision, selected_records, candidate_manifest, omitted_records
+            )
 
-            self._sessions[key] = selected_records
-            self._critical_manifests[key] = candidate_manifest
-            for record, reason in omitted_records:
-                logger.info(
-                    "Discarded context item id=%s reason=%s",
-                    record.message_id,
-                    reason,
-                )
-            return window
+    def _finish_turn(self, turn: _PendingTurn, content: str) -> None:
+        with self._transaction():
+            key = turn.window.tenant_id, turn.window.session_id
+            if not self._load_persisted_session(key) or self._revisions[key] != turn.revision:
+                raise ContextPersistenceError("Session changed during generation")
+            self._save_turn(turn, content)
+
+    def _save_turn(self, turn: _PendingTurn, content: str | None) -> None:
+        key = turn.window.tenant_id, turn.window.session_id
+        records = turn.records
+        omitted = list(turn.omitted)
+        if content:
+            reply = self._new_record(
+                Message(role=MessageRole.ASSISTANT, content=content),
+                priority=0,
+                critical=False,
+                manifest=turn.manifest,
+            )
+            records, discarded = self._apply_retention([*records, reply], turn.manifest)
+            omitted.extend(discarded)
+        self._verify_records(records, turn.manifest)
+        self._persist(key, records, turn.manifest)
+        self._sessions[key] = records
+        self._critical_manifests[key] = turn.manifest
+        for record, reason in omitted:
+            logger.info("Discarded context item id=%s reason=%s", record.message_id, reason)
 
     def purge_expired(self, tenant_id: str, session_id: str) -> tuple[str, ...]:
         with self._transaction():
@@ -258,16 +294,18 @@ class ContextManager:
             return tuple(record.message_id for record in expired_records)
 
     def get_messages(self, tenant_id: str, session_id: str) -> tuple[Message, ...]:
-        records = self._require_session(tenant_id, session_id)
-        key = self._session_key(tenant_id, session_id)
-        self._verify_records(records, self._manifest_for(key))
-        return tuple(self._decode(record) for record in records)
+        with self._lock:
+            records = self._require_session(tenant_id, session_id)
+            key = self._session_key(tenant_id, session_id)
+            self._verify_records(records, self._manifest_for(key))
+            return tuple(self._decode(record) for record in records)
 
     def verify_integrity(self, tenant_id: str, session_id: str) -> bool:
-        records = self._require_session(tenant_id, session_id)
-        key = self._session_key(tenant_id, session_id)
-        self._verify_records(records, self._manifest_for(key))
-        return True
+        with self._lock:
+            records = self._require_session(tenant_id, session_id)
+            key = self._session_key(tenant_id, session_id)
+            self._verify_records(records, self._manifest_for(key))
+            return True
 
     def compact(
         self,
@@ -351,8 +389,7 @@ class ContextManager:
     def _decode(record: _StoredMessage) -> Message:
         return Message.model_validate_json(record.serialized_message)
 
-    def _count_tokens(self, records: list[_StoredMessage]) -> int:
-        messages = tuple(self._decode(record) for record in records)
+    def _count_tokens(self, messages: tuple[Message, ...]) -> int:
         token_count = self._token_counter(messages)
         if isinstance(token_count, bool) or not isinstance(token_count, int) or token_count < 0:
             raise ValueError("token_counter must return a non-negative integer")
@@ -485,27 +522,33 @@ class ContextManager:
             record for record in records if record.critical or record.message_id in required
         ]
         selected_ids = {record.message_id for record in critical_records}
-        selected_tokens = self._count_tokens(critical_records)
+        decoded = tuple(self._decode(record) for record in records)
+        indices = [i for i, r in enumerate(records) if r.message_id in selected_ids]
+        messages = tuple(decoded[i] for i in indices)
+        selected_tokens = self._count_tokens(messages)
         self._verify_records(records, manifest)
         if selected_tokens > max_tokens:
             label = "Current and critical messages" if required else "Critical messages"
             raise ContextBudgetExceededError(
-                f"{label} require {selected_tokens} tokens, "
-                f"exceeding the {max_tokens}-token budget"
+                f"{label} require {selected_tokens} tokens, exceeding the {max_tokens}-token budget"
             )
 
         ranked_records = sorted(
             enumerate(records),
             key=lambda item: (-item[1].priority, -item[0]),
         )
-        for _, record in ranked_records:
+        for index, record in ranked_records:
             if record.message_id in selected_ids:
                 continue
-            candidate_ids = selected_ids | {record.message_id}
-            candidate_records = [
-                candidate for candidate in records if candidate.message_id in candidate_ids
-            ]
-            candidate_tokens = self._count_tokens(candidate_records)
+            if self._additive_tokens:
+                candidate_tokens = selected_tokens + self._count_tokens((decoded[index],))
+            else:
+                pos = bisect_left(indices, index)
+                candidate = messages[:pos] + (decoded[index],) + messages[pos:]
+                candidate_tokens = self._count_tokens(candidate)
+                if candidate_tokens <= max_tokens:
+                    indices.insert(pos, index)
+                    messages = candidate
             if candidate_tokens <= max_tokens:
                 selected_ids.add(record.message_id)
                 selected_tokens = candidate_tokens
@@ -520,10 +563,13 @@ class ContextManager:
         records: list[_StoredMessage],
         manifest: dict[str, str],
     ) -> None:
+        revision = uuid4().hex
         if self._store is None:
+            self._revisions[key] = revision
             return
         state = json.dumps(
             {
+                "revision": revision,
                 "manifest": manifest,
                 "records": [
                     {
@@ -541,23 +587,26 @@ class ContextManager:
             separators=(",", ":"),
         )
         self._store.save_session(*key, state)
+        self._revisions[key] = revision
 
     def _load_persisted_session(self, key: tuple[str, str]) -> bool:
         if self._store is None:
             return key in self._sessions
         state = self._store.load_session(*key)
         if state is None:
+            self._revisions.pop(key, None)
             self._sessions.pop(key, None)
             self._critical_manifests.pop(key, None)
             return False
-        records, manifest = self._deserialize_state(state)
+        records, manifest, revision = self._deserialize_state(state)
+        self._revisions[key] = revision
         self._verify_records(records, manifest)
         self._sessions[key] = records
         self._critical_manifests[key] = manifest
         return True
 
     @staticmethod
-    def _deserialize_state(state: str) -> tuple[list[_StoredMessage], dict[str, str]]:
+    def _deserialize_state(state: str) -> tuple[list[_StoredMessage], dict[str, str], str]:
         try:
             payload = json.loads(state)
         except json.JSONDecodeError as exc:
@@ -612,7 +661,12 @@ class ContextManager:
             for message_id, digest in raw_manifest.items()
             if isinstance(message_id, str) and isinstance(digest, str)
         }
-        return records, manifest
+        revision = payload.get("revision")
+        if revision is None:
+            revision = hashlib.sha256(state.encode()).hexdigest()
+        if not isinstance(revision, str):
+            raise MemoryIntegrityError("Invalid session revision")
+        return records, manifest, revision
 
     @classmethod
     def _verify_records(
