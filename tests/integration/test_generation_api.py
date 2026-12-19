@@ -333,3 +333,33 @@ def test_unexpected_api_errors_are_sanitized_when_debug_is_enabled() -> None:
     assert "private internal details" not in response.text
     assert "event: error" in stream.text
     assert "private internal details" not in stream.text
+
+
+@pytest.mark.parametrize("endpoint", ["/generate", "/generate/stream"])
+def test_api_model_policy(endpoint: str) -> None:
+    provider = APIProvider()
+    with TestClient(
+        create_app(LRESettings(), provider_factory=lambda _: {"test": provider})
+    ) as client:
+        body = {"provider": "test", "messages": [{"role": "user", "content": "x"}]}
+        for extra in [
+            {"model": "unknown"},
+            {"required_capabilities": ["absent"]},
+            {"complexity": "simple"},
+            {"routing_strategy": "cost"},
+        ]:
+            assert client.post(endpoint, json={**body, **extra}).status_code == 422
+        assert provider.max_active_calls == 0
+
+
+def test_configured_model_can_be_omitted_or_selected() -> None:
+    provider = APIProvider()
+    with TestClient(
+        create_app(
+            LRESettings(ollama_model="configured"), provider_factory=lambda _: {"ollama": provider}
+        )
+    ) as client:
+        body = {"provider": "ollama", "messages": [{"role": "user", "content": "x"}]}
+        assert client.post("/generate", json=body).json()["model"] == "configured"
+        assert client.post("/generate", json={**body, "model": "configured"}).status_code == 200
+        assert client.post("/generate", json={**body, "model": "different"}).status_code == 422

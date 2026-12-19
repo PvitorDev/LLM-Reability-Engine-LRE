@@ -29,12 +29,15 @@ class Message(BaseModel):
     content: str = Field(min_length=1)
 
 
-class GenerateRequest(BaseModel):
+class GenerationInput(BaseModel):
     messages: list[Message] = Field(min_length=1)
     model: str | None = None
     provider: str | None = None
     max_tokens: int | None = Field(default=None, gt=0)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class GenerateRequest(GenerationInput):
     routing_strategy: RoutingStrategy = RoutingStrategy.COST
     complexity: TaskComplexity = TaskComplexity.STANDARD
     required_capabilities: frozenset[str] = Field(default_factory=frozenset)

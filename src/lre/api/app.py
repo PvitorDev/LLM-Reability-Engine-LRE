@@ -110,7 +110,7 @@ def create_app(
         engine = _engine_for_request(request)
         semaphore = _semaphore_for_request(request)
         async with semaphore:
-            return await engine.generate(body)
+            return await engine.generate(body.resolve(settings_for_generation))
 
     @application.post(
         "/generate/stream",
@@ -136,10 +136,12 @@ def create_app(
         engine = _engine_for_request(request)
         semaphore = _semaphore_for_request(request)
 
+        resolved = body.resolve(settings_for_streaming)
+
         async def events() -> AsyncIterator[str]:
             async with semaphore:
                 try:
-                    async for event in engine.generate_stream(body):
+                    async for event in engine.generate_stream(resolved):
                         yield (
                             f"event: {event.event_type}\n"
                             f"data: {event.model_dump_json(exclude_none=True)}\n\n"
