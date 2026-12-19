@@ -51,3 +51,17 @@ docker compose up --build
 ```
 
 No package or container publication is performed by these commands.
+
+## Build inputs
+
+CI and Docker use `constraints.txt` for pinned dependencies. The public package
+keeps its compatibility ranges. To refresh the constraints from PowerShell with
+uv and Python 3.13, run the following command and review the diff.
+
+```powershell
+'hatchling' | uv pip compile pyproject.toml - --all-extras --universal --python-version 3.13 --only-binary :all: --no-header --no-annotate --upgrade --output-file constraints.txt
+```
+
+The workflow pins checkout v4 and setup-python v5 by commit. Docker uses the
+multi-platform digest of python:3.13-slim. Review dependency updates together
+with the package and container checks before merging.

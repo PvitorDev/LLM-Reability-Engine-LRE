@@ -511,3 +511,38 @@ def test_current_turn_outweighs_old_high_priority_history() -> None:
     window = manager.append_and_compact("t", "s", turn, max_tokens=2)
     assert window.messages == turn
     assert manager.get_messages("t", "s") == turn
+
+
+def test_compaction_reuses_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = ContextManager._decode
+    calls = 0
+
+    def decode(record):
+        nonlocal calls
+        calls += 1
+        return original(record)
+
+    manager = ContextManager(_count_characters)
+    manager.create_session("t", "s")
+    for _ in range(40):
+        manager.append("t", "s", _message(MessageRole.USER, "a"))
+    monkeypatch.setattr(ContextManager, "_decode", staticmethod(decode))
+    window = manager.compact("t", "s", max_tokens=30)
+    assert window.token_count == 30
+    assert calls <= 80
+
+
+def test_additive_compaction_counts_each_message_once() -> None:
+    visits = 0
+
+    def count(messages: tuple[Message, ...]) -> int:
+        nonlocal visits
+        visits += len(messages)
+        return _count_characters(messages)
+
+    manager = ContextManager(count, additive_tokens=True)
+    manager.create_session("t", "s")
+    for _ in range(40):
+        manager.append("t", "s", _message(MessageRole.USER, "a"))
+    assert manager.compact("t", "s", max_tokens=30).token_count == 30
+    assert visits == 40

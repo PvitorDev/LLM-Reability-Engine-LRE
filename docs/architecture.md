@@ -17,3 +17,11 @@ Model prices are supplied through versioned `ModelProfile` configuration. The
 project does not hard-code vendor prices or claim unmeasured benchmark results.
 Tracing uses the core protocol and is no-op by default unless an implementation is
 provided.
+
+## Context counting
+
+The default counter receives each candidate window in chronological order.
+For counters that sum independent message costs and return zero on empty input,
+pass `additive_tokens=True` to `ContextManager`. This mode counts each message
+once during selection. Keep the default for model-specific chat templates,
+shared overhead or counters that depend on neighboring messages.

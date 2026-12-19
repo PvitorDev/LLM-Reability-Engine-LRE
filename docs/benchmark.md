@@ -24,3 +24,13 @@ demonstration exercises the benchmark/evaluation reporting path, not those produ
 behaviors. Real provider benchmarks require an explicitly configured provider,
 versioned pricing, and operator authorization before execution. Real and simulated
 datasets/results are kept separate by the evaluation and benchmark contracts.
+
+## Interpreting failures
+
+`generation_success_rate` counts successful generations over all cases.
+`overall_success_rate` counts cases with successful generation and all planned
+deterministic assertions passing. A case with no assertions needs only successful
+generation. Semantic scores remain separate. `assertion_pass_rate` uses executed
+assertions. `assertion_coverage` divides executed assertions by
+`assertions_expected`, including checks skipped on failed generations.
+Rates with an empty denominator are null.

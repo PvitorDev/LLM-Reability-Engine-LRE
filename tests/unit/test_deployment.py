@@ -26,3 +26,9 @@ def test_compose_passes_provider_and_admission_settings() -> None:
         "CORS_ALLOWED_ORIGINS",
     ):
         assert f"LRE_{key}: " in compose and "${LRE_" + key + ":-" in compose
+
+
+def test_image_packages_license_before_installation() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "LICENSE" in dockerfile.split("RUN python -m pip install")[0]
+    assert "metadata.distribution" in dockerfile and "licenses/LICENSE" in dockerfile
