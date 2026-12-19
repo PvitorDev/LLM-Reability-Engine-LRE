@@ -43,6 +43,7 @@ class OllamaProvider(HTTPProviderAdapter):
         *,
         base_url: str = "http://localhost:11434",
         default_model: str | None = None,
+        think: bool | None = None,
         timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
         max_response_bytes: int = 10 * 1024 * 1024,
@@ -54,6 +55,7 @@ class OllamaProvider(HTTPProviderAdapter):
             max_response_bytes=max_response_bytes,
         )
         self._default_model = default_model
+        self._think = think
 
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         model = request.model or self._default_model
@@ -65,6 +67,8 @@ class OllamaProvider(HTTPProviderAdapter):
             "messages": [message.model_dump(mode="json") for message in request.messages],
             "stream": False,
         }
+        if self._think is not None:
+            payload["think"] = self._think
         options: dict[str, object] = {}
         if request.max_tokens is not None:
             options["num_predict"] = request.max_tokens
@@ -103,6 +107,8 @@ class OllamaProvider(HTTPProviderAdapter):
             "messages": [message.model_dump(mode="json") for message in request.messages],
             "stream": True,
         }
+        if self._think is not None:
+            payload["think"] = self._think
         options: dict[str, object] = {}
         if request.max_tokens is not None:
             options["num_predict"] = request.max_tokens

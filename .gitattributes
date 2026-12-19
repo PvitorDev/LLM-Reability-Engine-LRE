@@ -1,1 +1,5 @@
 *.sh text eol=lf
+docs/evidence/validation-gemini-10k.json -text
+scripts/gemini_audit.py -text
+docs/evidence/validation-context-quality.json -text
+scripts/context_quality.py -text
