@@ -58,6 +58,7 @@ class OpenAIProvider(HTTPProviderAdapter):
         api_key: SecretStr | str,
         base_url: str = "https://api.openai.com/v1",
         default_model: str | None = None,
+        reasoning_effort: str | None = None,
         timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
         max_response_bytes: int = 10 * 1024 * 1024,
@@ -72,6 +73,7 @@ class OpenAIProvider(HTTPProviderAdapter):
             max_response_bytes=max_response_bytes,
         )
         self._default_model = default_model
+        self._reasoning_effort = reasoning_effort
 
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         model = request.model or self._default_model
@@ -83,6 +85,8 @@ class OpenAIProvider(HTTPProviderAdapter):
             "messages": [message.model_dump(mode="json") for message in request.messages],
             "stream": False,
         }
+        if self._reasoning_effort is not None:
+            payload["reasoning_effort"] = self._reasoning_effort
         if request.max_tokens is not None:
             payload["max_tokens"] = request.max_tokens
         if request.temperature is not None:
@@ -128,6 +132,8 @@ class OpenAIProvider(HTTPProviderAdapter):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if self._reasoning_effort is not None:
+            payload["reasoning_effort"] = self._reasoning_effort
         if request.max_tokens is not None:
             payload["max_tokens"] = request.max_tokens
         if request.temperature is not None:

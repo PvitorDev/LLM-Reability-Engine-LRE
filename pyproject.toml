@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "llm-reliability-engine"
-version = "0.1.0"
+version = "0.2.0a1"
 description = "Reliability infrastructure for LLM applications"
 readme = "README.md"
 license = "Apache-2.0"
@@ -51,12 +51,13 @@ core-metadata-version = "2.4"
 packages = ["src/lre"]
 
 [tool.hatch.build.targets.sdist]
+include = ["/src/lre", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 core-metadata-version = "2.4"
 
 [tool.pytest.ini_options]
 addopts = "-ra"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

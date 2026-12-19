@@ -39,7 +39,7 @@ jobs:
         run: ruff check
 
       - name: MyPy
-        run: mypy src
+        run: mypy src scripts
 
       - name: Dependency audit
         run: pip-audit --skip-editable
@@ -49,7 +49,7 @@ jobs:
         run: |
           detect-secrets scan \
             --all-files \
-            --exclude-files '((^|/)\.git/|\.pytest_cache/|\.mypy_cache/|\.ruff_cache/|__pycache__/|docs\.md$|/dist/|/build/|/\.secrets/)' \
+            --exclude-files '(^\.secrets\.baseline$|(^|/)\.git/|\.pytest_cache/|\.mypy_cache/|\.ruff_cache/|__pycache__/|docs\.md$|/dist/|/build/|/\.secrets/)' \
             --exclude-lines '(example-openai-key|client-value)' \
             > "$RUNNER_TEMP/secret-scan.json"
 
@@ -60,10 +60,14 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as file:
               results = json.load(file).get("results", {})
 
+          with open(".secrets.baseline", encoding="utf-8") as file:
+              reviewed = json.load(file)
+
           findings = [
               (filename, item.get("line_number"), item.get("type"))
               for filename, items in results.items()
               for item in items
+              if item["hashed_secret"] not in reviewed.get(filename, [])
           ]
 
           for filename, line, secret_type in findings:
@@ -120,6 +124,8 @@ jobs:
           python -m venv "$RUNNER_TEMP/lre-server"
           "$RUNNER_TEMP/lre-server/bin/python" -m pip install "${wheel}[server]"
           "$RUNNER_TEMP/lre-server/bin/python" -c 'import fastapi; from lre.api.app import app; print(f"server extra import passed: {app.title}")'
+
+          "$RUNNER_TEMP/lre-server/bin/python" -I tests/packaging/http_smoke.py
 
   container:
     runs-on: ubuntu-24.04

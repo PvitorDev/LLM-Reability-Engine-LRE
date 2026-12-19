@@ -20,15 +20,21 @@ from lre.guardrails import (
     ToolCall,
     ToolDefinition,
 )
+from lre.retrieval import ContextPolicy, InsufficientContextError
 from lre.routing import ModelProfile, ModelRouter
 from lre.sessions import SessionPolicy
 
+__version__ = "0.2.0a1"
+
 __all__ = [
+    "__version__",
     "CircuitBreakerPolicy",
     "CircuitOpenError",
     "ContextBudgetExceededError",
     "ContextError",
     "ContextManager",
+    "ContextPolicy",
+    "InsufficientContextError",
     "ContextPersistenceError",
     "ContextSessionAlreadyExistsError",
     "ContextSessionNotFoundError",
