@@ -5,6 +5,15 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validat
 from lre.evaluation.models import EvaluationReport, EvaluationSource
 
 
+class BenchmarkPolicy(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True, allow_inf_nan=False, extra="forbid")
+
+    max_concurrency: int = Field(default=1, gt=0)
+    timeout_seconds: float | None = Field(default=None, gt=0)
+    max_cost_usd: float | None = Field(default=None, gt=0)
+    fail_fast: bool = False
+
+
 class DeterministicSummary(BaseModel):
     model_config = ConfigDict(frozen=True)
 
