@@ -113,6 +113,14 @@ class GuardrailExecution:
                 )
             return request
 
+    def remaining_budget(self) -> tuple[int, Decimal | None]:
+        with self._lock:
+            tokens = self.policy.max_total_tokens - self._total_tokens - self._reserved_tokens
+            limit = self.policy.max_cost_usd
+            if limit is None:
+                return tokens, None
+            return tokens, Decimal(str(limit)) - self._estimated_cost_usd - self._reserved_cost
+
     def reserve_call(
         self, request: GenerateRequest, profile: ModelProfile | None, inputs: int
     ) -> tuple[GenerateRequest, tuple[int, Decimal]]:

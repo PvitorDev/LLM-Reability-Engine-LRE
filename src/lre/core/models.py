@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 class RoutingStrategy(StrEnum):
     COST = "cost"
+    ESTIMATED_COST = "estimated_cost"
     LATENCY = "latency"
 
 

@@ -29,13 +29,14 @@ from lre.core.models import (
     GenerateStreamEvent,
     RoutingAttempt,
     RoutingDecision,
+    RoutingStrategy,
 )
 from lre.guardrails import ExecutionGuardrails, GuardrailExecution
 from lre.observability import Tracer
 from lre.observability.operations import Operations
 from lre.providers.base import ProviderAdapter
 from lre.routing.models import ModelProfile
-from lre.routing.router import ModelRouter
+from lre.routing.router import ModelRouter, RoutePlan
 
 if TYPE_CHECKING:
     from lre.context import ContextManager, _PendingTurn
@@ -76,10 +77,36 @@ class ReliabilityEngine:
             asyncio.Lock,
         ] = weakref.WeakValueDictionary()
 
+    def _plan(
+        self, router: ModelRouter, request: GenerateRequest, execution: GuardrailExecution
+    ) -> RoutePlan:
+        if request.routing_strategy is not RoutingStrategy.ESTIMATED_COST:
+            return router.plan(request, available_providers=self._providers)
+        tokens, cost = execution.remaining_budget()
+        if cost is not None and self._input_token_counter is None:
+            raise GuardrailConfigurationError("Cost limits require input_token_counter")
+        return router.plan(
+            request,
+            available_providers=[
+                key
+                for key, provider in self._providers.items()
+                if self._circuits.available(provider.name)
+            ],
+            input_token_counter=self._input_token_counter,
+            remaining_tokens=tokens,
+            remaining_cost=cost,
+        )
+
     def _reserve(
-        self, execution: GuardrailExecution, request: GenerateRequest, profile: ModelProfile | None
+        self,
+        execution: GuardrailExecution,
+        request: GenerateRequest,
+        profile: ModelProfile | None,
+        plan: RoutePlan | None = None,
     ) -> tuple[GenerateRequest, tuple[int, Decimal]]:
-        if self._input_token_counter is None:
+        if plan is not None and profile is not None and profile in plan.estimates:
+            inputs = plan.estimates[profile][0]
+        elif self._input_token_counter is None:
             if execution.policy.max_cost_usd is not None:
                 raise GuardrailConfigurationError("Cost limits require input_token_counter")
             inputs = sum(len(m.content.encode("utf-8")) + 3 for m in request.messages)
@@ -368,7 +395,7 @@ class ReliabilityEngine:
             "lre.routing.plan",
             {"routing.strategy": request.routing_strategy.value},
         ):
-            plan = self._router.plan(request, available_providers=self._providers)
+            plan = self._plan(self._router, request, execution)
         candidates = plan.candidates
         remaining_fallbacks = self._max_fallbacks
         attempts: list[RoutingAttempt] = []
@@ -379,7 +406,7 @@ class ReliabilityEngine:
             plan.strategy.value,
             candidates[0].provider,
             candidates[0].model,
-            plan.reason,
+            plan.reason_for(candidates[0]),
         )
 
         for profile in candidates:
@@ -392,7 +419,9 @@ class ReliabilityEngine:
             try:
                 with self._circuits.attempt(provider.name):
                     execution.require_cost_tracking(profile)
-                    routed_request, reservation = self._reserve(execution, routed_request, profile)
+                    routed_request, reservation = self._reserve(
+                        execution, routed_request, profile, plan
+                    )
                     if attempts:
                         remaining_fallbacks -= 1
                         self._operations.emit("fallback.count")
@@ -438,7 +467,7 @@ class ReliabilityEngine:
                 strategy=plan.strategy,
                 selected_provider=profile.provider,
                 selected_model=profile.model,
-                reason=plan.reason,
+                reason=plan.reason_for(profile),
                 attempts=attempts,
             )
             return response.model_copy(update={"routing_decision": decision})
@@ -462,7 +491,7 @@ class ReliabilityEngine:
             "lre.routing.plan",
             {"routing.strategy": request.routing_strategy.value},
         ):
-            plan = self._router.plan(request, available_providers=self._providers)
+            plan = self._plan(self._router, request, execution)
         candidates = plan.candidates
         remaining_fallbacks = self._max_fallbacks
         attempts: list[RoutingAttempt] = []
@@ -479,7 +508,9 @@ class ReliabilityEngine:
             try:
                 with self._circuits.attempt(provider.name):
                     execution.require_cost_tracking(profile)
-                    routed_request, reservation = self._reserve(execution, routed_request, profile)
+                    routed_request, reservation = self._reserve(
+                        execution, routed_request, profile, plan
+                    )
                     if attempts:
                         remaining_fallbacks -= 1
                         self._operations.emit("fallback.count")
@@ -515,7 +546,7 @@ class ReliabilityEngine:
                                 strategy=plan.strategy,
                                 selected_provider=profile.provider,
                                 selected_model=profile.model,
-                                reason=plan.reason,
+                                reason=plan.reason_for(profile),
                                 attempts=attempts,
                             )
                             break

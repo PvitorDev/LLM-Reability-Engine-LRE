@@ -45,6 +45,15 @@ class CircuitBreakers:
         self._states: dict[str, _Circuit] = {}
         self._lock = Lock()
 
+    def available(self, provider: str) -> bool:
+        with self._lock:
+            circuit = self._states.get(provider)
+            if self.policy is None or circuit is None:
+                return True
+            if circuit.state == "open":
+                return self.clock() >= circuit.retry_at
+            return circuit.state != "half_open" or circuit.probes < self.policy.half_open_max_calls
+
     def _acquire(self, provider: str, policy: CircuitBreakerPolicy) -> _Circuit:
         transition = False
         with self._lock:
