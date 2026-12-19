@@ -818,6 +818,27 @@ async def test_session_wait_counts_towards_timeout() -> None:
         )
 
 
+async def test_routed_stream_success_span() -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from lre.observability import OpenTelemetryTracer
+
+    exporter = InMemorySpanExporter()
+    tracing = TracerProvider()
+    tracing.add_span_processor(SimpleSpanProcessor(exporter))
+    engine = ReliabilityEngine(
+        {"test": FakeProvider("test")},
+        router=ModelRouter([_profile("test", "m", 1)]),
+        tracer=OpenTelemetryTracer(tracer_provider=tracing),
+    )
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    assert [ev.event_type async for ev in engine.generate_stream(request)] == ["chunk", "completed"]
+    spans = [s for s in exporter.get_finished_spans() if s.name == "lre.provider.generate_stream"]
+    assert len(spans) == 1 and "error.type" not in spans[0].attributes
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_model_alias_requires_explicit_pricing_equivalence(stream: bool) -> None:
     from lre.core.exceptions import ProviderResponseError

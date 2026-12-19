@@ -558,17 +558,19 @@ class ReliabilityEngine:
                 [message.model_dump(mode="json") for message in request.messages],
                 separators=(",", ":"),
             )
-        response_parts: list[str] | None = (
-            [] if self._include_content_in_traces else None
-        )
+        response_parts: list[str] | None = [] if self._include_content_in_traces else None
         with self._tracer.start_span(
             "lre.provider.generate_stream",
             attributes,
         ) as span:
             try:
+                terminal: GenerateStreamEvent | None = None
                 events = provider.generate_stream(request)
                 async with aclosing(events):
                     async for event in events:
+                        if event.event_type == "completed":
+                            terminal = event
+                            break
                         if response_parts is not None and event.content is not None:
                             response_parts.append(event.content)
                         yield event
@@ -577,6 +579,9 @@ class ReliabilityEngine:
             except Exception as exc:
                 span.set_error(type(exc).__name__)
                 raise
+
+        if terminal is not None:
+            yield terminal
 
     async def aclose(self) -> None:
         closed: set[int] = set()
