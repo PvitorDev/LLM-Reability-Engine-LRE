@@ -34,3 +34,34 @@ generation. Semantic scores remain separate. `assertion_pass_rate` uses executed
 assertions. `assertion_coverage` divides executed assertions by
 `assertions_expected`, including checks skipped on failed generations.
 Rates with an empty denominator are null.
+
+## Concurrent runs
+
+The default runner executes one case at a time. Configure one shared worker
+limit across configurations and cases. Reports retain sorted configuration
+IDs and dataset order regardless of completion order.
+
+```python
+from decimal import Decimal
+from lre.benchmarking import BenchmarkPolicy, BenchmarkRunner
+
+runner = BenchmarkRunner(
+    policy=BenchmarkPolicy(
+        max_concurrency=5, timeout_seconds=30, max_cost_usd=10, fail_fast=False
+    ),
+    estimate_cost=lambda configuration_id, case: Decimal("0.05"),
+)
+comparison = await runner.run(dataset, configurations)
+```
+
+Replace the sample amount with a conservative Decimal upper bound per case,
+including retries and semantic evaluation. A budget requires this callback.
+The runner reserves the full estimate before dispatch and retains it even
+after failure. Cases that exceed the remaining estimate receive
+BenchmarkBudgetExceeded. Actual provider charges can exceed an inaccurate
+estimate. Use provider or engine limits for enforcement.
+
+The per-case timeout covers asynchronous generation and semantic evaluation.
+By default failures are reported individually. With fail_fast enabled,
+execution errors and budget skips raise RuntimeError and cancel outstanding
+work. Assertion mismatches remain evaluation results.
