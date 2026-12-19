@@ -738,3 +738,53 @@ async def test_current_turn_must_fit_before_generation() -> None:
         )
     assert provider.calls == 0
     assert not manager.get_messages("t", "s")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_wrong_identity_rejected_before_pricing(stream: bool) -> None:
+    from lre.core.exceptions import ProviderResponseError
+
+    provider = FakeProvider("other", usage=Usage(input_tokens=1, output_tokens=1))
+    engine = ReliabilityEngine({"test": provider}, router=ModelRouter([_profile("test", "m", 1)]))
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    with pytest.raises(ProviderResponseError):
+        if stream:
+            async for _ in engine.generate_stream(request):
+                pytest.fail("Unverified chunk")
+        else:
+            await engine.generate(request)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_model_alias_requires_explicit_pricing_equivalence(stream: bool) -> None:
+    from lre.core.exceptions import ProviderResponseError
+
+    class VersionedProvider(FakeProvider):
+        async def generate(self, request: GenerateRequest) -> GenerateResponse:
+            return await super().generate(request.model_copy(update={"model": "v1"}))
+
+        async def generate_stream(
+            self, request: GenerateRequest
+        ) -> AsyncGenerator[GenerateStreamEvent]:
+            async for event in super().generate_stream(request.model_copy(update={"model": "v1"})):
+                yield event
+
+    profile = _profile("test", "latest", 1)
+    request = GenerateRequest(messages=[Message(role=MessageRole.USER, content="x")])
+    provider = VersionedProvider("test", usage=Usage(input_tokens=1, output_tokens=1))
+
+    async def run(p: ModelProfile) -> None:
+        engine = ReliabilityEngine({"test": provider}, router=ModelRouter([p]))
+        if stream:
+            assert [ev.event_type async for ev in engine.generate_stream(request)] == [
+                "chunk",
+                "completed",
+            ]
+        else:
+            assert (await engine.generate(request)).model == "v1"
+
+    with pytest.raises(ProviderResponseError):
+        await run(profile)
+    await run(
+        ModelProfile(**profile.model_dump(exclude={"response_aliases"}), response_aliases={"v1"})
+    )

@@ -15,3 +15,7 @@ class ModelProfile(BaseModel):
     complexity_tier: TaskComplexity = TaskComplexity.STANDARD
     capabilities: frozenset[str] = Field(default_factory=frozenset)
     enabled: bool = True
+    response_aliases: frozenset[str] = Field(default_factory=frozenset)
+
+    def matches_response(self, provider: str, model: str) -> bool:
+        return provider == self.provider and (model == self.model or model in self.response_aliases)

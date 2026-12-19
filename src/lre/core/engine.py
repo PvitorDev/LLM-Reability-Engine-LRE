@@ -371,6 +371,8 @@ class ReliabilityEngine:
                 )
                 continue
 
+            if not profile.matches_response(response.provider, response.model):
+                raise ProviderResponseError("Response identity differs from routed profile")
             execution.record_usage(response.usage, profile)
             attempts.append(
                 RoutingAttempt(
@@ -428,6 +430,10 @@ class ReliabilityEngine:
                 )
                 async with aclosing(events):
                     async for event in events:
+                        if not profile.matches_response(event.provider, event.model):
+                            raise ProviderResponseError(
+                                "Stream identity differs from routed profile"
+                            )
                         if event.event_type == "chunk":
                             received_content = True
                             yield event

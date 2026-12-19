@@ -42,9 +42,13 @@ class EvaluationEngine:
         self._generate = generate
         self._semantic_evaluator = semantic_evaluator
         self._pricing_profiles = dict(pricing_profiles or {})
-        for key, profile in self._pricing_profiles.items():
+        for key, profile in tuple(self._pricing_profiles.items()):
             if key != (profile.provider, profile.model):
                 raise ValueError("pricing profile keys must match provider/model values")
+            for alias in profile.response_aliases:
+                other = self._pricing_profiles.setdefault((profile.provider, alias), profile)
+                if other != profile:
+                    raise ValueError("Ambiguous pricing profile alias")
 
     async def evaluate(
         self,

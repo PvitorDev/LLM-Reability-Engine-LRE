@@ -229,3 +229,22 @@ def test_evaluation_report_rejects_mixed_usage_source() -> None:
                 cost_estimation_complete=False,
             ),
         )
+
+
+async def test_evaluation_prices_declared_response_alias() -> None:
+    profile = ModelProfile(
+        provider="test",
+        model="latest",
+        response_aliases={"test-model"},
+        pricing_version="v1",
+        input_cost_per_million=1,
+        output_cost_per_million=1,
+        expected_latency_ms=1,
+    )
+
+    async def generate(request: GenerateRequest) -> GenerateResponse:
+        return _response("expected output", usage=Usage(input_tokens=1, output_tokens=1))
+
+    engine = EvaluationEngine(generate, pricing_profiles={("test", "latest"): profile})
+    report = await engine.evaluate(_dataset())
+    assert report.usage_cost.cost_estimation_complete
