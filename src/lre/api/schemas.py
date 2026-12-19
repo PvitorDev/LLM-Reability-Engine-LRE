@@ -10,7 +10,12 @@ class ApiGenerateRequest(GenerationInput):
     provider: str = Field(min_length=1)
 
     def resolve(self, settings: LRESettings) -> GenerateRequest:
-        defaults = {"openai": settings.openai_model, "ollama": settings.ollama_model}
+        defaults = {
+            "anthropic": settings.anthropic_model,
+            "gemini": settings.gemini_model,
+            "openai": settings.openai_model,
+            "ollama": settings.ollama_model,
+        }
         default = defaults.get(self.provider)
         if (self.provider in defaults and not default) or (
             self.model is not None and self.model != default
