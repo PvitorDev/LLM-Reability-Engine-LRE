@@ -8,6 +8,10 @@ services:
       LRE_HOST: 0.0.0.0
       LRE_PORT: "8000"
       LRE_API_AUTH_TOKEN_FILE: /run/secrets/lre_api_auth_token
+      LRE_ANTHROPIC_API_KEY: "${LRE_ANTHROPIC_API_KEY:-}"
+      LRE_ANTHROPIC_MODEL: "${LRE_ANTHROPIC_MODEL:-}"
+      LRE_GEMINI_API_KEY: "${LRE_GEMINI_API_KEY:-}"
+      LRE_GEMINI_MODEL: "${LRE_GEMINI_MODEL:-}"
       LRE_OPENAI_API_KEY: ${LRE_OPENAI_API_KEY:-}
       LRE_OPENAI_BASE_URL: "${LRE_OPENAI_BASE_URL:-https://api.openai.com/v1}"
       LRE_OPENAI_MODEL: "${LRE_OPENAI_MODEL:-}"

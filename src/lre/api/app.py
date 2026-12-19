@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
+from lre import __version__
 from lre.api.middleware import AdmissionMiddleware, BearerMiddleware, RequestSizeLimitMiddleware
 from lre.api.schemas import ApiGenerateRequest
 from lre.config.settings import LRESettings, get_settings
@@ -55,6 +56,7 @@ def create_app(
 
     application = FastAPI(
         title=configured.app_name,
+        version=__version__,
         debug=False,
         lifespan=lifespan,
     )
