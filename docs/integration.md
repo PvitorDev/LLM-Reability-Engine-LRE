@@ -60,3 +60,18 @@ Supply a model-aware input_token_counter to ReliabilityEngine for accurate
 estimates. Without one the SDK approximates input using UTF-8 bytes plus
 three per message. A financial guardrail requires an explicit counter.
 The default COST strategy continues to compare the sum of unit rates.
+
+## Anthropic and Gemini
+
+Use AnthropicProvider or GeminiProvider from lre.providers with api_key and
+default_model. Both implement generate and generate_stream over HTTPX.
+For settings-based registration, set LRE_ANTHROPIC_API_KEY and
+LRE_ANTHROPIC_MODEL or LRE_GEMINI_API_KEY and LRE_GEMINI_MODEL. Keep keys
+on the server. Use a bare Gemini model ID without the models/ prefix.
+The API accepts the configured model only.
+
+These adapters support text conversations with optional leading system
+instructions. Tool messages and interleaved system messages are rejected.
+Set max_tokens explicitly when calling Anthropic directly. The adapter
+defaults to 1024 when the request omits it. Configure response aliases in
+pricing profiles when the service returns a different versioned model ID.
