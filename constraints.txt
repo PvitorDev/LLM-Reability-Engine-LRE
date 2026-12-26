@@ -14,7 +14,7 @@ cyclonedx-python-lib==11.14.0
 defusedxml==0.7.1
 detect-secrets==1.5.0
 docutils==0.23.2
-fastapi==0.168.3
+fastapi==0.168.4
 filelock==4.7.0
 h11==0.16.0
 hatchling==1.33.0
