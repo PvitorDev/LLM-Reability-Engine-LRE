@@ -70,7 +70,7 @@ rich==15.0.0
 ruff==0.17.8
 secretstorage==3.5.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x' and sys_platform == 'linux'
 sortedcontainers==2.4.0
-starlette==1.11.1
+starlette==1.11.2
 tomli==2.5.0
 tomli-w==1.2.0
 tomlkit==0.15.3
