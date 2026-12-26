@@ -54,7 +54,7 @@ pycparser==3.12 ; implementation_name != 'PyPy' and platform_machine != 'ppc64le
 pydantic==2.14.4
 pydantic-core==2.50.5
 pydantic-settings==2.16.4
-pygments==2.21.0
+pygments==2.21.1
 pyparsing==3.3.4
 pyproject-hooks==1.3.3
 pytest==9.2.0
